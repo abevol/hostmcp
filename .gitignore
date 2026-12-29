@@ -1,0 +1,6 @@
+/target
+tools/tsfunnel/hostmcp-tsfunnel
+tools/tsfunnel/hostmcp-tsfunnel.exe
+*.log
+.env
+.env.*
