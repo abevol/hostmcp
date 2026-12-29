@@ -169,14 +169,16 @@ async fn try_everything_http(
     if !cfg!(windows) || pattern.trim().is_empty() {
         return None;
     }
-    let mut urls = Vec::new();
-    if let Ok(custom) = std::env::var("HOSTMCP_EVERYTHING_URL")
+    let urls = if let Ok(custom) = std::env::var("HOSTMCP_EVERYTHING_URL")
         && !custom.trim().is_empty()
     {
-        urls.push(custom.trim().trim_end_matches('/').to_string());
-    }
-    urls.push("http://127.0.0.1:54321".to_string());
-    urls.push("http://127.0.0.1:22083".to_string());
+        vec![custom.trim().trim_end_matches('/').to_string()]
+    } else {
+        vec![
+            "http://127.0.0.1:54321".to_string(),
+            "http://127.0.0.1:22083".to_string(),
+        ]
+    };
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -348,7 +350,6 @@ impl ToolHandler for SearchFilesTool {
                 && !pattern.is_empty()
                 && let Some(ev_paths) = try_everything_http(&root, pattern, max_results + 50, offset).await
             {
-                backend = "everything-http";
                 for p in ev_paths {
                     if ctx.config.assert_public_path(&p).is_err() {
                         continue;
@@ -368,6 +369,9 @@ impl ToolHandler for SearchFilesTool {
                         score: 10,
                         matches: Vec::new(),
                     });
+                }
+                if !results.is_empty() {
+                    backend = "everything-http";
                 }
             }
 

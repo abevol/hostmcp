@@ -205,3 +205,91 @@ async fn windows_desktop_bridge_reads_cursor_and_windows() {
     assert_ne!(wins["isError"], true);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn search_files_falls_back_to_rust_walk_when_everything_returns_empty() {
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            unsafe {
+                std::env::set_var(key, val);
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    let (reg, _cfg, _proxy, dir) = setup_registry(&[]);
+    let target = dir.join("fresh-file.txt");
+    std::fs::write(&target, "fresh-content").unwrap();
+    let ctx = owner_ctx();
+
+    let empty_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let empty_addr = empty_listener.local_addr().unwrap();
+    let empty_app = axum::Router::new().route(
+        "/",
+        axum::routing::get(|| async {
+            axum::Json(json!({ "totalResults": 0, "results": [] }))
+        }),
+    );
+    let empty_srv = tokio::spawn(async move {
+        let _ = axum::serve(empty_listener, empty_app).await;
+    });
+
+    {
+        let _env = EnvGuard::set("HOSTMCP_EVERYTHING_URL", &format!("http://{empty_addr}"));
+        let res = reg.call_tool("search_files", json!({ "pattern": "fresh-file.txt" }), &ctx).await;
+        assert_ne!(res["isError"], true);
+        assert_eq!(res["structuredContent"]["backend"], "rust-walk");
+        assert_eq!(res["structuredContent"]["count"], 1);
+        assert_eq!(res["structuredContent"]["results"][0]["name"], "fresh-file.txt");
+    }
+    empty_srv.abort();
+
+    let hit_dir = dir.display().to_string();
+    let hit_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hit_addr = hit_listener.local_addr().unwrap();
+    let hit_app = axum::Router::new().route(
+        "/",
+        axum::routing::get(move || {
+            let p = hit_dir.clone();
+            async move {
+                axum::Json(json!({
+                    "totalResults": 1,
+                    "results": [{ "type": "file", "name": "fresh-file.txt", "path": p }]
+                }))
+            }
+        }),
+    );
+    let hit_srv = tokio::spawn(async move {
+        let _ = axum::serve(hit_listener, hit_app).await;
+    });
+
+    {
+        let _env = EnvGuard::set("HOSTMCP_EVERYTHING_URL", &format!("http://{hit_addr}"));
+        let res = reg.call_tool("search_files", json!({ "pattern": "fresh-file.txt" }), &ctx).await;
+        assert_ne!(res["isError"], true);
+        assert_eq!(res["structuredContent"]["backend"], "everything-http");
+        assert_eq!(res["structuredContent"]["count"], 1);
+        assert_eq!(res["structuredContent"]["results"][0]["name"], "fresh-file.txt");
+    }
+    hit_srv.abort();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
