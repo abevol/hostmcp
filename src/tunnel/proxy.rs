@@ -103,10 +103,14 @@ pub fn detect_system_proxy() -> Option<SystemProxyInfo> {
             let t = line.trim();
             if t.starts_with("HTTPSEnable : 1") || t.starts_with("HTTPEnable : 1") {
                 enabled = true;
-            } else if let Some(v) = t.strip_prefix("HTTPSProxy :").or_else(|| t.strip_prefix("HTTPProxy :")) {
-                if host.is_empty() { host = v.trim().to_string(); }
-            } else if let Some(v) = t.strip_prefix("HTTPSPort :").or_else(|| t.strip_prefix("HTTPPort :")) {
-                if port.is_empty() { port = v.trim().to_string(); }
+            } else if host.is_empty()
+                && let Some(v) = t.strip_prefix("HTTPSProxy :").or_else(|| t.strip_prefix("HTTPProxy :"))
+            {
+                host = v.trim().to_string();
+            } else if port.is_empty()
+                && let Some(v) = t.strip_prefix("HTTPSPort :").or_else(|| t.strip_prefix("HTTPPort :"))
+            {
+                port = v.trim().to_string();
             }
         }
         if enabled && !host.is_empty() && !port.is_empty() {

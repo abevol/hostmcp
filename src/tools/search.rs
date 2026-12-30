@@ -919,7 +919,12 @@ impl ToolHandler for SearchFilesTool {
                     {
                         continue;
                     }
-                    if !crate::core::config::is_path_inside(&root, &p) {
+                    if !crate::core::config::is_path_inside(&root, &p)
+                        && !crate::core::config::is_path_inside(
+                            &root,
+                            &crate::core::config::canonicalize_existing_prefix(&p),
+                        )
+                    {
                         continue;
                     }
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();

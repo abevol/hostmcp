@@ -171,10 +171,10 @@ pub async fn pointer(action: &str, x: i32, y: i32) -> Result<Value, String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub async fn type_text(text: &str) -> Result<Value, String> {
-    if std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty()) {
-        if run_cmd("wtype", &["--", text], 10_000).await.is_ok() {
-            return Ok(json!({ "ok": true, "length": text.chars().count(), "tool": "wtype" }));
-        }
+    if std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.is_empty())
+        && run_cmd("wtype", &["--", text], 10_000).await.is_ok()
+    {
+        return Ok(json!({ "ok": true, "length": text.chars().count(), "tool": "wtype" }));
     }
     run_cmd("xdotool", &["type", "--clearmodifiers", "--delay", "12", "--", text], 15_000).await?;
     Ok(json!({ "ok": true, "length": text.chars().count(), "tool": "xdotool" }))

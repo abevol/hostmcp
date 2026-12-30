@@ -208,6 +208,7 @@ pub fn build_mac_launcher_script(exe_path: &Path, profile_home: &Path, profile: 
     )
 }
 
+#[cfg(any(windows, test))]
 fn encode_utf16le_bom(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + text.len() * 2);
     out.extend_from_slice(&[0xFF, 0xFE]);
@@ -231,6 +232,7 @@ pub fn ensure_managed_file(path: &Path, marker: &str) -> Result<(), String> {
 pub fn manage_service(install: bool, profile: &ProfileSlug, lang: CliLang) -> Result<(), String> {
     let profile_home = resolve_profile_home(profile);
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
     let user_home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
 
     if install && !profile_home.join("cli.json").is_file() {
@@ -266,7 +268,7 @@ pub fn manage_service(install: bool, profile: &ProfileSlug, lang: CliLang) -> Re
             let _ = fs::remove_file(&target);
             let _ = Command::new("systemctl").args(["--user", "daemon-reload"]).status();
         }
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -343,7 +345,7 @@ pub fn manage_service(install: bool, profile: &ProfileSlug, lang: CliLang) -> Re
         fs::write(&plist_path, plist).map_err(|e| e.to_string())?;
         let _ = Command::new("launchctl").args(["bootstrap", "system", &plist_path.display().to_string()]).status();
         let _ = Command::new("launchctl").args(["enable", &format!("system/{label}")]).status();
-        return Ok(());
+        Ok(())
     }
 }
 
