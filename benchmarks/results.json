@@ -1,0 +1,1238 @@
+{
+  "generated_at": "2026-12-30T05:42:29.179669+00:00",
+  "quick_mode": false,
+  "host": {
+    "os": "Microsoft Windows 11 专业版 10.0.22631",
+    "cpu": "AMD Ryzen 7 5800X 8-Core Processor",
+    "logical_threads": 16,
+    "ram_gb": 63.9,
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "node": "v24.22.1",
+    "rg_path": "C:\\Users\\jayvi\\scoop\\shims\\rg.exe",
+    "everything_port_54321_listening": true
+  },
+  "versions": {
+    "hostmcp": "hostmcp 0.1.0",
+    "localmcp_cli": "0.3.1",
+    "hostmcp_git_head": "bf9c95c"
+  },
+  "footprint": {
+    "hostmcp_bytes": 5394432,
+    "hostmcp_files": 1,
+    "hostmcp_runtime_deps": 0,
+    "localmcp_cli_bytes": 32974866,
+    "localmcp_cli_files": 4229,
+    "node_exe_bytes": 93915464,
+    "localmcp_total_with_node_bytes": 126890330,
+    "size_ratio_pkg_only": 6.11275960101082,
+    "size_ratio_with_node": 23.522463532768604
+  },
+  "cold_start": {
+    "cli_version": {
+      "hostmcp": {
+        "count": 7,
+        "errors": 0,
+        "duration_ms": 250.69010000000003,
+        "rps": 27.922921567305607,
+        "min_ms": 34.668499999999995,
+        "p50_ms": 35.8031,
+        "p95_ms": 37.0563,
+        "p99_ms": 37.0563,
+        "max_ms": 37.0563,
+        "mean_ms": 35.79915714285714
+      },
+      "localmcp": {
+        "count": 7,
+        "errors": 0,
+        "duration_ms": 1166.4844,
+        "rps": 6.000937517895652,
+        "min_ms": 159.9576,
+        "p50_ms": 163.0807,
+        "p95_ms": 176.5357,
+        "p99_ms": 176.5357,
+        "max_ms": 176.5357,
+        "mean_ms": 166.61558571428571
+      },
+      "p50_speedup": 4.554932394122297,
+      "rps_ratio": 4.653093201526507,
+      "note": "LocalMCP-CLI 直接使用 node.exe <cli.js> 测量，排除 Windows .cmd wrapper 额外开销。"
+    },
+    "cli_version_cmd_wrapper": {
+      "count": 7,
+      "errors": 0,
+      "duration_ms": 1295.2927,
+      "rps": 5.404183934642726,
+      "min_ms": 178.58679999999998,
+      "p50_ms": 184.2871,
+      "p95_ms": 194.0329,
+      "p99_ms": 194.0329,
+      "max_ms": 194.0329,
+      "mean_ms": 185.0141
+    },
+    "stdio_cold_ready": {
+      "initialize": {
+        "hostmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 364.2476,
+          "rps": 19.217696973157818,
+          "min_ms": 38.6854,
+          "p50_ms": 39.6213,
+          "p95_ms": 50.167,
+          "p99_ms": 50.167,
+          "max_ms": 50.167,
+          "mean_ms": 41.44734285714286
+        },
+        "localmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 14250.0986,
+          "rps": 0.4912246712454327,
+          "min_ms": 1858.6317000000001,
+          "p50_ms": 1882.881,
+          "p95_ms": 2313.2833,
+          "p99_ms": 2313.2833,
+          "max_ms": 2313.2833,
+          "mean_ms": 1942.2523857142858
+        },
+        "p50_speedup": 47.521938957076124,
+        "rps_ratio": 39.12201096177435,
+        "note": null
+      },
+      "tools_list": {
+        "hostmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 364.2476,
+          "rps": 19.217696973157818,
+          "min_ms": 39.5497,
+          "p50_ms": 40.4378,
+          "p95_ms": 51.2265,
+          "p99_ms": 51.2265,
+          "max_ms": 51.2265,
+          "mean_ms": 42.284485714285715
+        },
+        "localmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 14250.0986,
+          "rps": 0.4912246712454327,
+          "min_ms": 1860.7822999999999,
+          "p50_ms": 1885.0375999999999,
+          "p95_ms": 2316.6724,
+          "p99_ms": 2316.6724,
+          "max_ms": 2316.6724,
+          "mean_ms": 1944.5586285714282
+        },
+        "p50_speedup": 46.61573082610824,
+        "rps_ratio": 39.12201096177435,
+        "note": null
+      },
+      "first_read_4kb": {
+        "hostmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 364.2476,
+          "rps": 19.217696973157818,
+          "min_ms": 45.0237,
+          "p50_ms": 46.4085,
+          "p95_ms": 58.4053,
+          "p99_ms": 58.4053,
+          "max_ms": 58.4053,
+          "mean_ms": 48.722899999999996
+        },
+        "localmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 14250.0986,
+          "rps": 0.4912246712454327,
+          "min_ms": 1897.3961,
+          "p50_ms": 1921.6329999999998,
+          "p95_ms": 2358.8311000000003,
+          "p99_ms": 2358.8311000000003,
+          "max_ms": 2358.8311000000003,
+          "mean_ms": 1982.2220857142856
+        },
+        "p50_speedup": 41.40691899113309,
+        "rps_ratio": 39.12201096177435,
+        "note": null
+      }
+    },
+    "http_foreground_cold_ready": {
+      "hostmcp": {
+        "count": 7,
+        "errors": 0,
+        "duration_ms": 358.0586,
+        "rps": 19.54987256275928,
+        "min_ms": 47.3324,
+        "p50_ms": 48.5048,
+        "p95_ms": 51.1912,
+        "p99_ms": 51.1912,
+        "max_ms": 51.1912,
+        "mean_ms": 48.662014285714285
+      },
+      "localmcp": {
+        "count": 7,
+        "errors": 0,
+        "duration_ms": 3172.8391,
+        "rps": 2.206225963365114,
+        "min_ms": 433.5975,
+        "p50_ms": 443.7301,
+        "p95_ms": 457.87489999999997,
+        "p99_ms": 457.87489999999997,
+        "max_ms": 457.87489999999997,
+        "mean_ms": 444.75884285714284
+      },
+      "p50_speedup": 9.148168841021919,
+      "rps_ratio": 8.861228581019978,
+      "note": "spawn 前台 HTTP 服务起至 stdout 输出监听 URL 且 GET /health 返回 200。"
+    },
+    "daemon_lifecycle": {
+      "start": {
+        "hostmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 1571.1501,
+          "rps": 4.455334980407027,
+          "min_ms": 86.6628,
+          "p50_ms": 88.9555,
+          "p95_ms": 90.67840000000001,
+          "p99_ms": 90.67840000000001,
+          "max_ms": 90.67840000000001,
+          "mean_ms": 88.72950000000002
+        },
+        "localmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 7115.519499999999,
+          "rps": 0.9837651347874179,
+          "min_ms": 628.4001999999999,
+          "p50_ms": 634.5879,
+          "p95_ms": 708.9704999999999,
+          "p99_ms": 708.9704999999999,
+          "max_ms": 708.9704999999999,
+          "mean_ms": 644.387357142857
+        },
+        "p50_speedup": 7.133768007599305,
+        "rps_ratio": 4.528860418874046,
+        "note": null
+      },
+      "status": {
+        "hostmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 1571.1501,
+          "rps": 4.455334980407027,
+          "min_ms": 37.1451,
+          "p50_ms": 38.726200000000006,
+          "p95_ms": 42.219500000000004,
+          "p99_ms": 42.219500000000004,
+          "max_ms": 42.219500000000004,
+          "mean_ms": 39.17254285714285
+        },
+        "localmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 7115.519499999999,
+          "rps": 0.9837651347874179,
+          "min_ms": 176.3083,
+          "p50_ms": 178.8747,
+          "p95_ms": 187.17520000000002,
+          "p99_ms": 187.17520000000002,
+          "max_ms": 187.17520000000002,
+          "mean_ms": 180.14485714285715
+        },
+        "p50_speedup": 4.618958224664438,
+        "rps_ratio": 4.528860418874046,
+        "note": null
+      },
+      "stop": {
+        "hostmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 1571.1501,
+          "rps": 4.455334980407027,
+          "min_ms": 89.4629,
+          "p50_ms": 91.9734,
+          "p95_ms": 104.7057,
+          "p99_ms": 104.7057,
+          "max_ms": 104.7057,
+          "mean_ms": 96.00532857142856
+        },
+        "localmcp": {
+          "count": 7,
+          "errors": 0,
+          "duration_ms": 7115.519499999999,
+          "rps": 0.9837651347874179,
+          "min_ms": 182.15529999999998,
+          "p50_ms": 188.45149999999998,
+          "p95_ms": 206.3011,
+          "p99_ms": 206.3011,
+          "max_ms": 206.3011,
+          "mean_ms": 191.3621
+        },
+        "p50_speedup": 2.048978291549513,
+        "rps_ratio": 4.528860418874046,
+        "note": null
+      }
+    }
+  },
+  "memory": {
+    "stdio_idle_hostmcp": {
+      "working_set_mb": 9.78515625,
+      "private_mb": 2.578125
+    },
+    "stdio_idle_localmcp": {
+      "working_set_mb": 131.3046875,
+      "private_mb": 92.5
+    },
+    "http_daemon_idle_hostmcp": {
+      "working_set_mb": 9.92578125,
+      "private_mb": 2.46875
+    },
+    "http_daemon_idle_localmcp": {
+      "working_set_mb": 82.90625,
+      "private_mb": 45.39453125
+    },
+    "http_stress_c16_hostmcp": {
+      "peak_working_set_mb": 22.671875,
+      "peak_private_mb": 15.30859375,
+      "final_working_set_mb": 20.0625,
+      "final_private_mb": 12.55859375,
+      "samples": 42
+    },
+    "http_stress_c16_localmcp": {
+      "peak_working_set_mb": 111.6171875,
+      "peak_private_mb": 103.9140625,
+      "final_working_set_mb": 105.0703125,
+      "final_private_mb": 97.4609375,
+      "samples": 274
+    },
+    "http_stress_c64_hostmcp": {
+      "peak_working_set_mb": 23.98046875,
+      "peak_private_mb": 16.01953125,
+      "final_working_set_mb": 21.9375,
+      "final_private_mb": 14.64453125,
+      "samples": 82
+    },
+    "http_stress_c64_localmcp": {
+      "peak_working_set_mb": 115.0078125,
+      "peak_private_mb": 107.14453125,
+      "final_working_set_mb": 95.69921875,
+      "final_private_mb": 86.640625,
+      "samples": 551
+    }
+  },
+  "protocol": {
+    "tools_list_meta": {
+      "hostmcp_tool_count": 13,
+      "hostmcp_plain_bytes": 7695,
+      "localmcp_tool_count": 14,
+      "localmcp_plain_bytes": 9554
+    },
+    "http_health_c1": {
+      "hostmcp": {
+        "count": 1000,
+        "errors": 0,
+        "duration_ms": 111.7201,
+        "rps": 8950.94078863159,
+        "min_ms": 0.0974,
+        "p50_ms": 0.1044,
+        "p95_ms": 0.1419,
+        "p99_ms": 0.1681,
+        "max_ms": 0.2097,
+        "mean_ms": 0.1115555999999999
+      },
+      "localmcp": {
+        "count": 1000,
+        "errors": 0,
+        "duration_ms": 141.0121,
+        "rps": 7091.59001248829,
+        "min_ms": 0.1079,
+        "p50_ms": 0.1349,
+        "p95_ms": 0.17809999999999998,
+        "p99_ms": 0.2263,
+        "max_ms": 0.8753,
+        "mean_ms": 0.1408500000000001
+      },
+      "p50_speedup": 1.2921455938697317,
+      "rps_ratio": 1.2621909575805965,
+      "note": null
+    },
+    "http_health_c16": {
+      "hostmcp": {
+        "count": 5000,
+        "errors": 0,
+        "duration_ms": 80.3075,
+        "rps": 62260.68549014725,
+        "min_ms": 0.136,
+        "p50_ms": 0.24250000000000002,
+        "p95_ms": 0.3609,
+        "p99_ms": 0.4642,
+        "max_ms": 2.322,
+        "mean_ms": 0.25593713999999906
+      },
+      "localmcp": {
+        "count": 5000,
+        "errors": 0,
+        "duration_ms": 412.4241,
+        "rps": 12123.442834693704,
+        "min_ms": 0.11299999999999999,
+        "p50_ms": 1.2432,
+        "p95_ms": 1.7415,
+        "p99_ms": 2.3121,
+        "max_ms": 7.038,
+        "mean_ms": 1.3173770000000016
+      },
+      "p50_speedup": 5.12659793814433,
+      "rps_ratio": 5.135561435731407,
+      "note": null
+    },
+    "http_health_c64": {
+      "hostmcp": {
+        "count": 8000,
+        "errors": 0,
+        "duration_ms": 125.23899999999999,
+        "rps": 63877.86552112362,
+        "min_ms": 0.1969,
+        "p50_ms": 0.9412,
+        "p95_ms": 1.5093999999999999,
+        "p99_ms": 2.488,
+        "max_ms": 5.5751,
+        "mean_ms": 0.992450912500001
+      },
+      "localmcp": {
+        "count": 8000,
+        "errors": 0,
+        "duration_ms": 588.2124,
+        "rps": 13600.529332601625,
+        "min_ms": 0.176,
+        "p50_ms": 4.5581,
+        "p95_ms": 5.568,
+        "p99_ms": 8.5302,
+        "max_ms": 21.44,
+        "mean_ms": 4.680874312499999
+      },
+      "p50_speedup": 4.842860178495537,
+      "rps_ratio": 4.696719073132171,
+      "note": null
+    },
+    "http_mcp_initialize_c1": {
+      "hostmcp": {
+        "count": 300,
+        "errors": 0,
+        "duration_ms": 735.2614,
+        "rps": 408.0181551758327,
+        "min_ms": 2.0650999999999997,
+        "p50_ms": 2.4567,
+        "p95_ms": 2.862,
+        "p99_ms": 3.0306,
+        "max_ms": 3.2199,
+        "mean_ms": 2.449668666666666
+      },
+      "localmcp": {
+        "count": 300,
+        "errors": 0,
+        "duration_ms": 986.8818,
+        "rps": 303.98777239584314,
+        "min_ms": 2.585,
+        "p50_ms": 3.2485999999999997,
+        "p95_ms": 4.011,
+        "p99_ms": 4.5249,
+        "max_ms": 4.9977,
+        "mean_ms": 3.2874786666666655
+      },
+      "p50_speedup": 1.3223429804208897,
+      "rps_ratio": 1.3422189713753503,
+      "note": null
+    },
+    "http_mcp_initialize_c16": {
+      "hostmcp": {
+        "count": 1600,
+        "errors": 0,
+        "duration_ms": 1885.0593,
+        "rps": 848.7796643850938,
+        "min_ms": 3.0234,
+        "p50_ms": 17.3094,
+        "p95_ms": 26.7498,
+        "p99_ms": 28.9548,
+        "max_ms": 32.3199,
+        "mean_ms": 18.802819125000003
+      },
+      "localmcp": {
+        "count": 1600,
+        "errors": 0,
+        "duration_ms": 6599.0459,
+        "rps": 242.4592924865093,
+        "min_ms": 4.5958,
+        "p50_ms": 64.6548,
+        "p95_ms": 73.18560000000001,
+        "p99_ms": 90.83479999999999,
+        "max_ms": 101.69640000000001,
+        "mean_ms": 65.50100287500013
+      },
+      "p50_speedup": 3.735242122777219,
+      "rps_ratio": 3.5007099776648936,
+      "note": null
+    },
+    "http_mcp_tools_list_plain_c1": {
+      "hostmcp": {
+        "count": 400,
+        "errors": 0,
+        "duration_ms": 187.2387,
+        "rps": 2136.310495640057,
+        "min_ms": 0.39330000000000004,
+        "p50_ms": 0.4341,
+        "p95_ms": 0.5251,
+        "p99_ms": 0.5601,
+        "max_ms": 0.6237,
+        "mean_ms": 0.4452567500000001
+      },
+      "localmcp": {
+        "count": 400,
+        "errors": 0,
+        "duration_ms": 208.2792,
+        "rps": 1920.4990224659975,
+        "min_ms": 0.44260000000000005,
+        "p50_ms": 0.4799,
+        "p95_ms": 0.5821,
+        "p99_ms": 0.6274,
+        "max_ms": 0.7062999999999999,
+        "mean_ms": 0.4926599999999998
+      },
+      "p50_speedup": 1.1055056438608615,
+      "rps_ratio": 1.1123726024587866,
+      "note": null
+    },
+    "http_mcp_tools_list_plain_c16": {
+      "hostmcp": {
+        "count": 2000,
+        "errors": 0,
+        "duration_ms": 127.6727,
+        "rps": 15665.05603782171,
+        "min_ms": 0.6279,
+        "p50_ms": 0.928,
+        "p95_ms": 1.4158,
+        "p99_ms": 1.7834,
+        "max_ms": 2.4673,
+        "mean_ms": 0.9772969000000006
+      },
+      "localmcp": {
+        "count": 2000,
+        "errors": 0,
+        "duration_ms": 714.1939000000001,
+        "rps": 2800.359958269036,
+        "min_ms": 0.7311000000000001,
+        "p50_ms": 5.625,
+        "p95_ms": 6.2078999999999995,
+        "p99_ms": 7.084499999999999,
+        "max_ms": 7.7524999999999995,
+        "mean_ms": 5.664673700000013
+      },
+      "p50_speedup": 6.061422413793103,
+      "rps_ratio": 5.593943732685218,
+      "note": null
+    },
+    "http_mcp_tools_list_gzip_c16": {
+      "hostmcp": {
+        "count": 2000,
+        "errors": 0,
+        "duration_ms": 176.5468,
+        "rps": 11328.440957298575,
+        "min_ms": 0.7874,
+        "p50_ms": 1.3028,
+        "p95_ms": 2.1039000000000003,
+        "p99_ms": 2.9714,
+        "max_ms": 4.5737,
+        "mean_ms": 1.3693750499999997
+      },
+      "localmcp": {
+        "count": 2000,
+        "errors": 0,
+        "duration_ms": 988.6705000000001,
+        "rps": 2022.918656923616,
+        "min_ms": 1.1787,
+        "p50_ms": 7.4942,
+        "p95_ms": 10.9809,
+        "p99_ms": 12.7857,
+        "max_ms": 13.448500000000001,
+        "mean_ms": 7.8533751000000045
+      },
+      "p50_speedup": 5.752379490328524,
+      "rps_ratio": 5.600047692736431,
+      "note": null
+    },
+    "http_mcp_computer_status_c1": {
+      "hostmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 450.00210000000004,
+        "rps": 444.44237038004934,
+        "min_ms": 1.9751,
+        "p50_ms": 2.1965,
+        "p95_ms": 2.5833000000000004,
+        "p99_ms": 2.9765,
+        "max_ms": 3.3427000000000002,
+        "mean_ms": 2.2463435000000005
+      },
+      "localmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 5253.058099999999,
+        "rps": 38.073060718669765,
+        "min_ms": 24.153399999999998,
+        "p50_ms": 25.8593,
+        "p95_ms": 29.3261,
+        "p99_ms": 30.505000000000003,
+        "max_ms": 33.6646,
+        "mean_ms": 26.258098500000003
+      },
+      "p50_speedup": 11.772956977008878,
+      "rps_ratio": 11.67340796854059,
+      "note": null
+    },
+    "http_mcp_computer_status_c16": {
+      "hostmcp": {
+        "count": 400,
+        "errors": 0,
+        "duration_ms": 128.08610000000002,
+        "rps": 3122.8993622258777,
+        "min_ms": 2.3514999999999997,
+        "p50_ms": 4.891699999999999,
+        "p95_ms": 6.7522,
+        "p99_ms": 10.133,
+        "max_ms": 10.507900000000001,
+        "mean_ms": 5.0341562500000006
+      },
+      "localmcp": {
+        "count": 400,
+        "errors": 0,
+        "duration_ms": 10298.8225,
+        "rps": 38.83939159064058,
+        "min_ms": 25.2515,
+        "p50_ms": 411.7385,
+        "p95_ms": 423.98010000000005,
+        "p99_ms": 427.9583,
+        "max_ms": 429.0863,
+        "mean_ms": 404.15045450000025
+      },
+      "p50_speedup": 84.17084040313185,
+      "rps_ratio": 80.4054655423188,
+      "note": null
+    },
+    "stdio_tools_list_seq": {
+      "hostmcp": {
+        "count": 500,
+        "errors": 0,
+        "duration_ms": 256.808,
+        "rps": 1946.979844864646,
+        "min_ms": 0.3637,
+        "p50_ms": 0.4789,
+        "p95_ms": 0.5996,
+        "p99_ms": 0.6842,
+        "max_ms": 0.7923,
+        "mean_ms": 0.4902914000000001
+      },
+      "localmcp": {
+        "count": 500,
+        "errors": 0,
+        "duration_ms": 158.6483,
+        "rps": 3151.6253246961987,
+        "min_ms": 0.1842,
+        "p50_ms": 0.27280000000000004,
+        "p95_ms": 0.32689999999999997,
+        "p99_ms": 0.38249999999999995,
+        "max_ms": 0.8228000000000001,
+        "mean_ms": 0.27696779999999965
+      },
+      "p50_speedup": 0.5696387554813115,
+      "rps_ratio": 0.6177700850440797,
+      "note": null
+    },
+    "stdio_read_file_4kb_seq": {
+      "hostmcp": {
+        "count": 500,
+        "errors": 0,
+        "duration_ms": 1058.2152,
+        "rps": 472.4936855943857,
+        "min_ms": 1.9049,
+        "p50_ms": 2.0925000000000002,
+        "p95_ms": 2.3392,
+        "p99_ms": 2.5966,
+        "max_ms": 4.0782,
+        "mean_ms": 2.115239200000002
+      },
+      "localmcp": {
+        "count": 500,
+        "errors": 0,
+        "duration_ms": 2263.5583,
+        "rps": 220.89115177638675,
+        "min_ms": 4.1161,
+        "p50_ms": 4.496,
+        "p95_ms": 4.9655000000000005,
+        "p99_ms": 5.236400000000001,
+        "max_ms": 5.831799999999999,
+        "mean_ms": 4.526007000000002
+      },
+      "p50_speedup": 2.148626045400239,
+      "rps_ratio": 2.139034007449524,
+      "note": null
+    }
+  },
+  "tools": {
+    "list_directory_flat_200": {
+      "hostmcp": {
+        "count": 50,
+        "errors": 0,
+        "duration_ms": 5405.4659,
+        "rps": 9.249896479783546,
+        "min_ms": 102.54520000000001,
+        "p50_ms": 106.7593,
+        "p95_ms": 119.6314,
+        "p99_ms": 124.8621,
+        "max_ms": 124.8621,
+        "mean_ms": 108.06217000000008
+      },
+      "localmcp": {
+        "count": 50,
+        "errors": 0,
+        "duration_ms": 10746.1096,
+        "rps": 4.652846645077954,
+        "min_ms": 204.947,
+        "p50_ms": 210.99370000000002,
+        "p95_ms": 259.49870000000004,
+        "p99_ms": 293.0989,
+        "max_ms": 293.0989,
+        "mean_ms": 214.87827000000001
+      },
+      "p50_speedup": 1.9763496013930404,
+      "rps_ratio": 1.9880080272081637,
+      "note": null
+    },
+    "list_directory_tree_d3": {
+      "hostmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 10433.8231,
+        "rps": 1.916842925964501,
+        "min_ms": 511.5168,
+        "p50_ms": 520.2628,
+        "p95_ms": 530.6363,
+        "p99_ms": 539.7886,
+        "max_ms": 539.7886,
+        "mean_ms": 521.4172849999999
+      },
+      "localmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 23333.825399999998,
+        "rps": 0.8571247816056771,
+        "min_ms": 1128.9703,
+        "p50_ms": 1156.3349999999998,
+        "p95_ms": 1202.4592,
+        "p99_ms": 1351.7934,
+        "max_ms": 1351.7934,
+        "mean_ms": 1166.44424
+      },
+      "p50_speedup": 2.222597887067843,
+      "rps_ratio": 2.23636390768404,
+      "note": null
+    },
+    "read_file_4kb": {
+      "hostmcp": {
+        "count": 300,
+        "errors": 0,
+        "duration_ms": 694.2252,
+        "rps": 432.13643065679554,
+        "min_ms": 2.0481000000000003,
+        "p50_ms": 2.2566,
+        "p95_ms": 2.6767000000000003,
+        "p99_ms": 2.9451,
+        "max_ms": 3.2382,
+        "mean_ms": 2.3128993333333328
+      },
+      "localmcp": {
+        "count": 300,
+        "errors": 0,
+        "duration_ms": 1500.3198,
+        "rps": 199.95736908891024,
+        "min_ms": 4.229100000000001,
+        "p50_ms": 4.9441,
+        "p95_ms": 5.838,
+        "p99_ms": 6.1198,
+        "max_ms": 6.8197,
+        "mean_ms": 4.999714333333332
+      },
+      "p50_speedup": 2.1909509882123546,
+      "rps_ratio": 2.161142810719058,
+      "note": null
+    },
+    "read_file_512kb": {
+      "hostmcp": {
+        "count": 100,
+        "errors": 0,
+        "duration_ms": 468.83979999999997,
+        "rps": 213.29247218346225,
+        "min_ms": 3.8314999999999997,
+        "p50_ms": 4.6467,
+        "p95_ms": 5.2411,
+        "p99_ms": 5.5706,
+        "max_ms": 5.6088,
+        "mean_ms": 4.657063000000001
+      },
+      "localmcp": {
+        "count": 100,
+        "errors": 0,
+        "duration_ms": 836.9258000000001,
+        "rps": 119.48490535242192,
+        "min_ms": 7.4597999999999995,
+        "p50_ms": 8.2007,
+        "p95_ms": 9.5453,
+        "p99_ms": 11.895,
+        "max_ms": 12.5458,
+        "mean_ms": 8.342158999999995
+      },
+      "p50_speedup": 1.7648438676910494,
+      "rps_ratio": 1.785099729161219,
+      "note": null
+    },
+    "read_file_line_range": {
+      "hostmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 519.2518,
+        "rps": 385.16958439046334,
+        "min_ms": 2.247,
+        "p50_ms": 2.5373,
+        "p95_ms": 2.9987999999999997,
+        "p99_ms": 3.2493000000000003,
+        "max_ms": 3.9439999999999995,
+        "mean_ms": 2.5947150000000003
+      },
+      "localmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 1275.2684000000002,
+        "rps": 156.82973090213792,
+        "min_ms": 5.2035,
+        "p50_ms": 6.0051000000000005,
+        "p95_ms": 8.7884,
+        "p99_ms": 9.5545,
+        "max_ms": 9.861,
+        "mean_ms": 6.374228
+      },
+      "p50_speedup": 2.3667284120915935,
+      "rps_ratio": 2.4559729980714557,
+      "note": null
+    },
+    "read_file_batch_20": {
+      "hostmcp": {
+        "count": 80,
+        "errors": 0,
+        "duration_ms": 2503.3376,
+        "rps": 31.957335678575674,
+        "min_ms": 30.313699999999997,
+        "p50_ms": 31.1815,
+        "p95_ms": 32.386900000000004,
+        "p99_ms": 32.9374,
+        "max_ms": 33.5711,
+        "mean_ms": 31.2772675
+      },
+      "localmcp": {
+        "count": 80,
+        "errors": 0,
+        "duration_ms": 5317.9409,
+        "rps": 15.043416522361127,
+        "min_ms": 64.6707,
+        "p50_ms": 66.0925,
+        "p95_ms": 69.2631,
+        "p99_ms": 69.8468,
+        "max_ms": 71.1306,
+        "mean_ms": 66.4606525
+      },
+      "p50_speedup": 2.119606176739413,
+      "rps_ratio": 2.124340280751585,
+      "note": null
+    },
+    "write_file_4kb": {
+      "hostmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 518.2603,
+        "rps": 385.90646437707073,
+        "min_ms": 2.2956,
+        "p50_ms": 2.5662,
+        "p95_ms": 2.8552,
+        "p99_ms": 3.2965,
+        "max_ms": 3.559,
+        "mean_ms": 2.5901179999999986
+      },
+      "localmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 995.7013999999999,
+        "rps": 200.8634315468473,
+        "min_ms": 4.564,
+        "p50_ms": 4.9198,
+        "p95_ms": 5.4178999999999995,
+        "p99_ms": 5.699,
+        "max_ms": 7.1436,
+        "mean_ms": 4.977337
+      },
+      "p50_speedup": 1.9171537682175983,
+      "rps_ratio": 1.9212380342464972,
+      "note": null
+    },
+    "write_file_256kb": {
+      "hostmcp": {
+        "count": 100,
+        "errors": 0,
+        "duration_ms": 351.7534,
+        "rps": 284.2900736709297,
+        "min_ms": 3.2334,
+        "p50_ms": 3.4764,
+        "p95_ms": 3.9022,
+        "p99_ms": 4.0668,
+        "max_ms": 4.248,
+        "mean_ms": 3.5151110000000005
+      },
+      "localmcp": {
+        "count": 100,
+        "errors": 0,
+        "duration_ms": 656.3046999999999,
+        "rps": 152.36825212435627,
+        "min_ms": 6.068300000000001,
+        "p50_ms": 6.5322000000000005,
+        "p95_ms": 7.1505,
+        "p99_ms": 7.899500000000001,
+        "max_ms": 7.979,
+        "mean_ms": 6.560955
+      },
+      "p50_speedup": 1.8790127718329308,
+      "rps_ratio": 1.865809115135774,
+      "note": null
+    },
+    "edit_file_replace": {
+      "hostmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 548.0314,
+        "rps": 364.9425927054545,
+        "min_ms": 2.4637000000000002,
+        "p50_ms": 2.6793,
+        "p95_ms": 3.3642,
+        "p99_ms": 3.6941,
+        "max_ms": 3.7883999999999998,
+        "mean_ms": 2.7388075000000005
+      },
+      "localmcp": {
+        "count": 200,
+        "errors": 0,
+        "duration_ms": 1034.779,
+        "rps": 193.27798496104,
+        "min_ms": 4.7497,
+        "p50_ms": 5.1138,
+        "p95_ms": 5.639,
+        "p99_ms": 6.0517,
+        "max_ms": 7.1392,
+        "mean_ms": 5.172613000000001
+      },
+      "p50_speedup": 1.908632851864293,
+      "rps_ratio": 1.8881746556857875,
+      "note": null
+    },
+    "apply_patch_codex": {
+      "hostmcp": {
+        "count": 150,
+        "errors": 0,
+        "duration_ms": 405.4805,
+        "rps": 369.931476359529,
+        "min_ms": 2.5141999999999998,
+        "p50_ms": 2.6672000000000002,
+        "p95_ms": 2.9702,
+        "p99_ms": 3.1521000000000003,
+        "max_ms": 3.2387,
+        "mean_ms": 2.701866666666667
+      },
+      "localmcp": {
+        "count": 150,
+        "errors": 0,
+        "duration_ms": 780.9591,
+        "rps": 192.07151821395,
+        "min_ms": 4.7491,
+        "p50_ms": 5.1578,
+        "p95_ms": 5.7148,
+        "p99_ms": 6.0801,
+        "max_ms": 6.2743,
+        "mean_ms": 5.205069333333335
+      },
+      "p50_speedup": 1.9337882423515296,
+      "rps_ratio": 1.9260090189293937,
+      "note": null
+    },
+    "run_command_hostname": {
+      "hostmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 876.3619,
+        "rps": 22.821621980599566,
+        "min_ms": 41.160000000000004,
+        "p50_ms": 43.681200000000004,
+        "p95_ms": 46.0328,
+        "p99_ms": 46.1964,
+        "max_ms": 46.1964,
+        "mean_ms": 43.81531500000001
+      },
+      "localmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 22139.976000000002,
+        "rps": 0.9033433459909803,
+        "min_ms": 1014.3208,
+        "p50_ms": 1094.2487,
+        "p95_ms": 1215.6582,
+        "p99_ms": 1376.9151,
+        "max_ms": 1376.9151,
+        "mean_ms": 1106.99537
+      },
+      "p50_speedup": 25.050793018506816,
+      "rps_ratio": 25.263508146577344,
+      "note": null
+    },
+    "search_builtin_filename": {
+      "hostmcp": {
+        "count": 12,
+        "errors": 0,
+        "duration_ms": 11746.247000000001,
+        "rps": 1.0216029000582059,
+        "min_ms": 951.8664,
+        "p50_ms": 973.6793,
+        "p95_ms": 1008.3519000000001,
+        "p99_ms": 1064.6861999999999,
+        "max_ms": 1064.6861999999999,
+        "mean_ms": 978.835375
+      },
+      "localmcp": {
+        "count": 12,
+        "errors": 0,
+        "duration_ms": 7057.365199999999,
+        "rps": 1.7003512869080377,
+        "min_ms": 540.6115,
+        "p50_ms": 551.3497000000001,
+        "p95_ms": 591.1204,
+        "p99_ms": 961.9963,
+        "max_ms": 961.9963,
+        "mean_ms": 588.0935249999999
+      },
+      "hostmcp_engine": "rust-walk",
+      "localmcp_engine": "walk",
+      "hostmcp_count": 50,
+      "localmcp_count": 50,
+      "hostmcp_total": 100,
+      "hostmcp_truncated": true,
+      "localmcp_truncated": true,
+      "p50_speedup": 0.5662538989993934,
+      "note": "双方均走纯内置目录遍历（HostMCP 因 fileType=file 跳过 Everything HTTP；LocalMCP-CLI 设置 LOCAL_MCP_DISABLE_FAST_SEARCH=1）。"
+    },
+    "search_builtin_content_literal": {
+      "hostmcp": {
+        "count": 6,
+        "errors": 0,
+        "duration_ms": 8152.670499999999,
+        "rps": 0.7359551695361661,
+        "min_ms": 1296.2808,
+        "p50_ms": 1341.4622,
+        "p95_ms": 1481.1044,
+        "p99_ms": 1481.1044,
+        "max_ms": 1481.1044,
+        "mean_ms": 1358.7381666666668
+      },
+      "localmcp": {
+        "count": 6,
+        "errors": 0,
+        "duration_ms": 56717.628500000006,
+        "rps": 0.10578721569784956,
+        "min_ms": 9180.1014,
+        "p50_ms": 9507.072600000001,
+        "p95_ms": 9694.8747,
+        "p99_ms": 9694.8747,
+        "max_ms": 9694.8747,
+        "mean_ms": 9452.913533333332
+      },
+      "hostmcp_engine": "rust-walk",
+      "localmcp_engine": "walk",
+      "hostmcp_count": 50,
+      "localmcp_count": 50,
+      "hostmcp_total": 50,
+      "hostmcp_truncated": false,
+      "localmcp_truncated": false,
+      "p50_speedup": 7.087096900680468,
+      "note": "纯内置内容搜索；HostMCP count 为命中文件数，LocalMCP-CLI count 为命中行数。"
+    },
+    "search_builtin_content_regex": {
+      "hostmcp": {
+        "count": 6,
+        "errors": 0,
+        "duration_ms": 8246.477499999999,
+        "rps": 0.7275833833294277,
+        "min_ms": 1331.635,
+        "p50_ms": 1358.101,
+        "p95_ms": 1488.6558,
+        "p99_ms": 1488.6558,
+        "max_ms": 1488.6558,
+        "mean_ms": 1374.3878000000002
+      },
+      "localmcp": {
+        "count": 6,
+        "errors": 0,
+        "duration_ms": 55684.042,
+        "rps": 0.10775079869381608,
+        "min_ms": 9180.0032,
+        "p50_ms": 9302.5534,
+        "p95_ms": 9372.3804,
+        "p99_ms": 9372.3804,
+        "max_ms": 9372.3804,
+        "mean_ms": 9280.651433333334
+      },
+      "hostmcp_engine": "rust-walk",
+      "localmcp_engine": "walk",
+      "hostmcp_count": 40,
+      "localmcp_count": 40,
+      "hostmcp_total": 40,
+      "hostmcp_truncated": false,
+      "localmcp_truncated": false,
+      "p50_speedup": 6.8496771595043375,
+      "note": "纯内置正则内容搜索；HostMCP count 为命中文件数，LocalMCP-CLI count 为命中行数。"
+    },
+    "search_default_repo_filename": {
+      "hostmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 518.4415,
+        "rps": 38.57715865724484,
+        "min_ms": 24.4084,
+        "p50_ms": 25.2747,
+        "p95_ms": 28.528000000000002,
+        "p99_ms": 35.3033,
+        "max_ms": 35.3033,
+        "mean_ms": 25.90628
+      },
+      "localmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 5357.5301,
+        "rps": 3.733063487594778,
+        "min_ms": 256.22270000000003,
+        "p50_ms": 268.7487,
+        "p95_ms": 278.0687,
+        "p99_ms": 297.1594,
+        "max_ms": 297.1594,
+        "mean_ms": 267.85873499999997
+      },
+      "hostmcp_engine": "everything-http",
+      "localmcp_engine": "everything",
+      "hostmcp_count": 43,
+      "localmcp_count": 43,
+      "hostmcp_total": 43,
+      "hostmcp_truncated": false,
+      "localmcp_truncated": false,
+      "p50_speedup": 10.633111372241807,
+      "note": "开箱默认配置搜索 hostmcp 仓库 *.rs 文件（不禁用任何索引/外部引擎）。"
+    },
+    "search_default_repo_content": {
+      "hostmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 904.8425,
+        "rps": 22.10329421971227,
+        "min_ms": 42.6126,
+        "p50_ms": 44.6579,
+        "p95_ms": 49.7482,
+        "p99_ms": 50.1051,
+        "max_ms": 50.1051,
+        "mean_ms": 45.23026
+      },
+      "localmcp": {
+        "count": 20,
+        "errors": 0,
+        "duration_ms": 3964.3001,
+        "rps": 5.045026737506578,
+        "min_ms": 174.9087,
+        "p50_ms": 196.26950000000002,
+        "p95_ms": 222.8127,
+        "p99_ms": 230.20090000000002,
+        "max_ms": 230.20090000000002,
+        "mean_ms": 198.200255
+      },
+      "hostmcp_engine": "rust-walk",
+      "localmcp_engine": "ripgrep",
+      "hostmcp_count": 11,
+      "localmcp_count": 27,
+      "hostmcp_total": 11,
+      "hostmcp_truncated": false,
+      "localmcp_truncated": false,
+      "p50_speedup": 4.394955875668136,
+      "note": "开箱默认配置搜索 hostmcp 仓库 ToolRegistry（透明对比内置引擎与外部 rg.exe）。"
+    }
+  },
+  "stress": {
+    "mixed_stress_c16": {
+      "hostmcp": {
+        "count": 800,
+        "errors": 0,
+        "duration_ms": 2025.3565,
+        "rps": 394.99219026378813,
+        "min_ms": 0.4421,
+        "p50_ms": 8.2834,
+        "p95_ms": 339.53909999999996,
+        "p99_ms": 663.0859999999999,
+        "max_ms": 666.9723,
+        "mean_ms": 37.50514599999999
+      },
+      "localmcp": {
+        "count": 800,
+        "errors": 0,
+        "duration_ms": 13690.3499,
+        "rps": 58.435321656753274,
+        "min_ms": 2.1605000000000003,
+        "p50_ms": 351.4476,
+        "p95_ms": 562.6433,
+        "p99_ms": 643.2255,
+        "max_ms": 669.4472000000001,
+        "mean_ms": 270.54206224999984
+      },
+      "p50_speedup": 42.42794021778497,
+      "rps_ratio": 6.759476615598291,
+      "note": null
+    },
+    "mixed_stress_c64": {
+      "hostmcp": {
+        "count": 1600,
+        "errors": 0,
+        "duration_ms": 4047.3621,
+        "rps": 395.31921297578,
+        "min_ms": 1.0288000000000002,
+        "p50_ms": 70.4584,
+        "p95_ms": 647.0163,
+        "p99_ms": 815.545,
+        "max_ms": 1183.9546,
+        "mean_ms": 148.71285362499992
+      },
+      "localmcp": {
+        "count": 1600,
+        "errors": 0,
+        "duration_ms": 27626.882599999997,
+        "rps": 57.91460524757144,
+        "min_ms": 1.5365000000000002,
+        "p50_ms": 1516.8051,
+        "p95_ms": 2050.4463,
+        "p99_ms": 2124.1232999999997,
+        "max_ms": 2229.6348,
+        "mean_ms": 1093.4676573125012
+      },
+      "p50_speedup": 21.52766880882904,
+      "rps_ratio": 6.825898429003919,
+      "note": null
+    }
+  }
+}
