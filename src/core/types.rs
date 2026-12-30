@@ -409,6 +409,8 @@ pub struct SavedCliConfig {
     pub cf_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cf_hostname: Option<String>,
+    #[serde(skip, default)]
+    pub cf_relogin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frp_server: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1,7 +1,10 @@
 use crate::cli::NormalizedOpts;
 use crate::core::audit::AuditLogger;
 use crate::core::auth::AuthService;
-use crate::core::config::{resolve_profile_home, ConfigOptions, RuntimeConfig};
+use crate::core::config::{
+    current_platform, resolve_or_create_device_id, resolve_profile_home, ConfigOptions,
+    RuntimeConfig,
+};
 use crate::core::coord::{
     is_pid_alive, pick_available_port, register_active_instance, resolve_coord_dir, terminate_pid,
     unregister_active_instance, wait_pid_exit, ActiveInstanceRecord,
@@ -62,6 +65,7 @@ pub fn config_for(opts: &NormalizedOpts) -> Result<SavedCliConfig, String> {
             secret_key: None,
             cf_token: None,
             cf_hostname: None,
+            cf_relogin: false,
             frp_server: None,
             frp_port: None,
             frp_token: None,
@@ -83,8 +87,17 @@ pub fn config_for(opts: &NormalizedOpts) -> Result<SavedCliConfig, String> {
             opts.profile.as_str().to_string()
         },
         secret_key: prior.secret_key,
-        cf_token: opts.cf_token.clone().or(prior.cf_token),
-        cf_hostname: opts.cf_hostname.clone().or(prior.cf_hostname),
+        cf_token: if opts.cf_relogin && opts.cf_token.is_none() {
+            None
+        } else {
+            opts.cf_token.clone().or(prior.cf_token)
+        },
+        cf_hostname: if opts.cf_relogin && opts.cf_hostname.is_none() {
+            None
+        } else {
+            opts.cf_hostname.clone().or(prior.cf_hostname)
+        },
+        cf_relogin: opts.cf_relogin,
         frp_server: opts.frp_server.clone().or(prior.frp_server),
         frp_port: opts.frp_port.or(prior.frp_port),
         frp_token: opts.frp_token.clone().or(prior.frp_token),
@@ -327,7 +340,7 @@ async fn send_handshake(stream_opt: &mut Option<TcpStream>, token: &str, msg: &H
     let _ = stream.flush().await;
 }
 
-pub async fn start_instance(cfg: SavedCliConfig, lang: CliLang, lang_raw: &str) -> Result<(), String> {
+pub async fn start_instance(mut cfg: SavedCliConfig, lang: CliLang, lang_raw: &str) -> Result<(), String> {
     let profile = ProfileSlug::parse(&cfg.profile);
     let _roots = validate_config(&cfg, lang)?;
     let profile_home = resolve_profile_home(&profile);
@@ -342,6 +355,51 @@ pub async fn start_instance(cfg: SavedCliConfig, lang: CliLang, lang_raw: &str) 
     }
 
     let handshake_env = parse_handshake_env();
+    if handshake_env.is_none()
+        && cfg.tunnel == TunnelProvider::CloudflareAuth
+        && cfg.cf_token.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        use std::io::{IsTerminal, Write};
+        let device_id = resolve_or_create_device_id(
+            &profile_home.join(".hostmcp-artifacts"),
+            current_platform(),
+            &profile.instance_id("cli"),
+        );
+        let status_cb: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|msg: &str| {
+            eprintln!("{msg}");
+        });
+        let mut prompt_fn = |label: &str| -> Option<String> {
+            let prompt = match lang {
+                CliLang::Zh => format!("请输入你在 Cloudflare 中选择的主域名（例如 example.com，将自动绑定 {label}.<主域名>）: "),
+                CliLang::Ja => format!("Cloudflare で選択したルートドメインを入力してください（例: example.com、{label}.<domain> に割り当て）: "),
+                CliLang::En => format!("Enter the root domain selected in Cloudflare (e.g. example.com, binds {label}.<domain>): "),
+            };
+            let _ = write!(std::io::stderr(), "{prompt}");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).ok()?;
+            let trimmed = line.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        };
+        let prompt_opt: Option<crate::tunnel::cloudflare::RootDomainPrompt<'_>> =
+            if std::io::stdin().is_terminal() {
+                Some(&mut prompt_fn)
+            } else {
+                None
+            };
+        let state = crate::tunnel::cloudflare::ensure_cloudflare_cli_ready(
+            &profile_home,
+            &device_id,
+            cfg.cf_hostname.as_deref(),
+            cfg.cf_relogin,
+            status_cb,
+            prompt_opt,
+        )
+        .await?;
+        cfg.cf_hostname = Some(state.hostname);
+        cfg.cf_relogin = false;
+    }
+
     if cfg.daemon && handshake_env.is_none() {
         return spawn_detached_daemon(&cfg, &profile, &profile_home, lang, lang_raw).await;
     }
@@ -681,6 +739,7 @@ async fn run_server(
         final_url = apply_state("local", &format!("http://127.0.0.1:{bound_port}"));
     } else {
         let ts_state_ready = profile_home.join("tsfunnel-state").join("tailscaled.state").is_file();
+        let cf_state_ready = crate::tunnel::cloudflare::has_ready_cloudflare_cli_state(profile_home);
         let t_cfg = TunnelConfig {
             provider: cfg.tunnel,
             coord_dir: coord_dir.clone(),
@@ -688,6 +747,8 @@ async fn run_server(
             device_id: st.device_id.clone(),
             cf_token: cfg.cf_token.clone(),
             cf_hostname: cfg.cf_hostname.clone(),
+            cf_state_ready,
+            cf_relogin: cfg.cf_relogin,
             frp_server: cfg.frp_server.clone(),
             frp_port: cfg.frp_port,
             frp_token: cfg.frp_token.clone(),

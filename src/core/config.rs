@@ -1420,7 +1420,7 @@ struct DeviceIdentityFile {
     device_id: String,
 }
 
-fn resolve_or_create_device_id(artifact_dir: &Path, platform: &str, instance_id: &str) -> String {
+pub fn resolve_or_create_device_id(artifact_dir: &Path, platform: &str, instance_id: &str) -> String {
     let file_path = artifact_dir.join("device-id.json");
     if let Ok(Some(rec)) = read_json_file::<DeviceIdentityFile>(&file_path)
         && !rec.device_id.trim().is_empty()

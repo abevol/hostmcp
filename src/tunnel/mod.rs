@@ -25,6 +25,8 @@ pub struct TunnelConfig {
     pub device_id: String,
     pub cf_token: Option<String>,
     pub cf_hostname: Option<String>,
+    pub cf_state_ready: bool,
+    pub cf_relogin: bool,
     pub frp_server: Option<String>,
     pub frp_port: Option<u16>,
     pub frp_token: Option<String>,
@@ -252,8 +254,9 @@ pub fn build_clean_tunnel_env() -> BTreeMap<String, String> {
 
 pub fn resolve_auto_order(cfg: &TunnelConfig, ssh_available: bool, tun_active: bool) -> Vec<TunnelProvider> {
     let mut order = Vec::new();
-    if cfg.cf_token.as_deref().is_some_and(|s| !s.trim().is_empty())
-        && cfg.cf_hostname.as_deref().is_some_and(|s| !s.trim().is_empty())
+    if (cfg.cf_token.as_deref().is_some_and(|s| !s.trim().is_empty())
+        && cfg.cf_hostname.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        || cfg.cf_state_ready
     {
         order.push(TunnelProvider::CloudflareAuth);
     }
@@ -354,7 +357,9 @@ pub async fn start_single_provider(
         TunnelProvider::TunnlGg => ssh::start_ssh_provider("tunnl_gg", port).await,
         TunnelProvider::LocalhostRun => ssh::start_ssh_provider("localhost_run", port).await,
         TunnelProvider::CloudflareQuick => cloudflare::start_cloudflare_quick(port, home_dir).await,
-        TunnelProvider::CloudflareAuth => cloudflare::start_cloudflare_auth(cfg, port, home_dir).await,
+        TunnelProvider::CloudflareAuth => {
+            cloudflare::start_cloudflare_auth(cfg, port, home_dir, on_status).await
+        }
         TunnelProvider::FrpCustom => frp::start_frp_custom(cfg, port, home_dir).await,
         TunnelProvider::TailscaleFunnel => {
             tsfunnel::start_tailscale_funnel(cfg, port, home_dir, on_status).await
@@ -412,9 +417,11 @@ mod tests {
             provider: TunnelProvider::Auto,
             coord_dir: PathBuf::from("."),
             instance_id: "cli".into(),
-            device_id: "win32_abcd".into(),
+            device_id: "windows_abcd".into(),
             cf_token: None,
             cf_hostname: None,
+            cf_state_ready: false,
+            cf_relogin: false,
             frp_server: None,
             frp_port: None,
             frp_token: None,
@@ -438,6 +445,14 @@ mod tests {
         assert!(!with_tun.contains(&TunnelProvider::TunnlGg));
         let no_tun = resolve_auto_order(&cfg, true, false);
         assert!(no_tun.contains(&TunnelProvider::TunnlGg));
+    }
+
+    #[test]
+    fn auto_order_prioritizes_ready_cf_cli_state() {
+        let mut cfg = dummy_cfg();
+        cfg.cf_state_ready = true;
+        let order = resolve_auto_order(&cfg, true, false);
+        assert_eq!(order[0], TunnelProvider::CloudflareAuth);
     }
 
     #[test]

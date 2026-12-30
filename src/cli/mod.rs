@@ -34,6 +34,9 @@ pub struct SharedOpts {
     #[arg(long = "cf-hostname", value_name = "HOST")]
     pub cf_hostname: Option<String>,
 
+    #[arg(long = "cf-relogin")]
+    pub cf_relogin: bool,
+
     #[arg(long = "frp-server", value_name = "ADDR")]
     pub frp_server: Option<String>,
 
@@ -305,6 +308,7 @@ pub struct NormalizedOpts {
     pub resume: bool,
     pub cf_token: Option<String>,
     pub cf_hostname: Option<String>,
+    pub cf_relogin: bool,
     pub frp_server: Option<String>,
     pub frp_port: Option<u16>,
     pub frp_token: Option<String>,
@@ -355,6 +359,7 @@ fn has_non_interactive_start_flags(opts: &SharedOpts) -> bool {
         || opts.tunnel.is_some()
         || opts.cf_token.is_some()
         || opts.cf_hostname.is_some()
+        || opts.cf_relogin
         || opts.frp_server.is_some()
         || opts.frp_port.is_some()
         || opts.frp_token.is_some()
@@ -379,6 +384,7 @@ fn normalize_shared(opts: SharedOpts, is_stdio: bool) -> Result<NormalizedOpts, 
             || opts.tunnel.is_some()
             || opts.cf_token.is_some()
             || opts.cf_hostname.is_some()
+            || opts.cf_relogin
             || opts.frp_server.is_some()
             || opts.frp_port.is_some()
             || opts.frp_token.is_some()
@@ -410,6 +416,8 @@ fn normalize_shared(opts: SharedOpts, is_stdio: bool) -> Result<NormalizedOpts, 
         Some(t)
     } else if opts.local_only {
         Some(TunnelProvider::Local)
+    } else if opts.cf_relogin {
+        Some(TunnelProvider::CloudflareAuth)
     } else {
         None
     };
@@ -437,6 +445,7 @@ fn normalize_shared(opts: SharedOpts, is_stdio: bool) -> Result<NormalizedOpts, 
         resume: opts.resume,
         cf_token: opts.cf_token,
         cf_hostname: opts.cf_hostname,
+        cf_relogin: opts.cf_relogin,
         frp_server: opts.frp_server,
         frp_port: opts.frp_port,
         frp_token: opts.frp_token,
@@ -465,6 +474,7 @@ fn merge_opts(global: SharedOpts, sub: SharedOpts) -> Result<SharedOpts, String>
         tunnel: sub.tunnel.or(global.tunnel),
         cf_token: sub.cf_token.or(global.cf_token),
         cf_hostname: sub.cf_hostname.or(global.cf_hostname),
+        cf_relogin: global.cf_relogin || sub.cf_relogin,
         frp_server: sub.frp_server.or(global.frp_server),
         frp_port: sub.frp_port.or(global.frp_port),
         frp_token: sub.frp_token.or(global.frp_token),
@@ -707,5 +717,27 @@ mod tests {
         }
         assert!(parse_from(["hostmcp", "--read-write", "--read-only"]).is_err());
         assert!(parse_from(["hostmcp", "--read-write", "--full-control"]).is_err());
+    }
+
+    #[test]
+    fn parses_cf_relogin_and_tokenless_cloudflare_auth() {
+        match parse_from(["hostmcp", "--cf-relogin"]).unwrap() {
+            ParsedCommand::Start { interactive, opts } => {
+                assert!(!interactive);
+                assert!(opts.cf_relogin);
+                assert_eq!(opts.tunnel, Some(TunnelProvider::CloudflareAuth));
+            }
+            _ => panic!("expected Start"),
+        }
+        match parse_from(["hostmcp", "--tunnel", "cloudflare_auth", "--cf-hostname", "mcp"]).unwrap() {
+            ParsedCommand::Start { interactive, opts } => {
+                assert!(!interactive);
+                assert_eq!(opts.tunnel, Some(TunnelProvider::CloudflareAuth));
+                assert!(opts.cf_token.is_none());
+                assert_eq!(opts.cf_hostname.as_deref(), Some("mcp"));
+            }
+            _ => panic!("expected Start"),
+        }
+        assert!(parse_from(["hostmcp", "stdio", "--cf-relogin"]).is_err());
     }
 }

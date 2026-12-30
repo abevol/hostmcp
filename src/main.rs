@@ -73,6 +73,7 @@ fn dispatch(cmd: ParsedCommand) -> Result<(), String> {
                 resume: true,
                 cf_token: None,
                 cf_hostname: None,
+                cf_relogin: false,
                 frp_server: None,
                 frp_port: None,
                 frp_token: None,

@@ -16,7 +16,7 @@ const BASH_COMPLETION: &str = r#"_hostmcp() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
   cmds="start stdio status url stop ps doctor connect logs audit reload restart rotate-key completions ui service"
-  opts="-r --root -p --port -d --daemon -f --foreground --profile --read-only --read-write --full-control --tunnel --local-only --resume --lang --json --help --version"
+  opts="-r --root -p --port -d --daemon -f --foreground --profile --read-only --read-write --full-control --tunnel --cf-token --cf-hostname --cf-relogin --local-only --resume --lang --json --help --version"
   if [[ ${COMP_CWORD} -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "${cmds} ${opts}" -- "${cur}") )
     return 0
@@ -91,6 +91,9 @@ complete -c hostmcp -l profile -d "Instance profile"
 complete -c hostmcp -l read-only -d "Read-only mode"
 complete -c hostmcp -l read-write -d "Read-write mode"
 complete -c hostmcp -l full-control -d "Full control mode"
+complete -c hostmcp -l cf-token -d "Cloudflare tunnel token"
+complete -c hostmcp -l cf-hostname -d "Cloudflare hostname or subdomain"
+complete -c hostmcp -l cf-relogin -d "Re-login Cloudflare CLI and switch domain"
 complete -c hostmcp -l json -d "JSON output"
 complete -c hostmcp -l lang -d "Language"
 complete -c hostmcp -n "__fish_seen_subcommand_from connect" -a "claude-desktop claude-code cursor codex vscode windsurf antigravity gemini-cli print"
@@ -106,7 +109,7 @@ const PS_COMPLETION: &str = r#"Register-ArgumentCompleter -Native -CommandName h
     'connect' { @('claude-desktop','claude-code','cursor','codex','vscode','windsurf','antigravity','gemini-cli','print','--apply','--dry-run','--stdio','--name','--profile','--json') }
     'completions' { @('bash','zsh','fish','powershell') }
     'service' { @('install','uninstall','--profile') }
-    default { @('start','stdio','status','url','stop','ps','doctor','connect','logs','audit','reload','restart','rotate-key','completions','ui','service','-r','--root','-p','--port','-d','--daemon','-f','--foreground','--profile','--read-only','--read-write','--full-control','--tunnel','--local-only','--resume','--lang','--json') }
+    default { @('start','stdio','status','url','stop','ps','doctor','connect','logs','audit','reload','restart','rotate-key','completions','ui','service','-r','--root','-p','--port','-d','--daemon','-f','--foreground','--profile','--read-only','--read-write','--full-control','--tunnel','--cf-token','--cf-hostname','--cf-relogin','--local-only','--resume','--lang','--json') }
   }
   $items | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
     [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
