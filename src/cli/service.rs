@@ -2,6 +2,8 @@ use crate::core::config::resolve_profile_home;
 use crate::core::types::{CliLang, ProfileSlug};
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::process::Command;
 
 pub const LINUX_MARKER: &str = "# Managed by hostmcp\n";

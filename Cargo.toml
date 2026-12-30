@@ -5,7 +5,6 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Single-binary host MCP server and tunnel daemon with zero runtime dependencies."
 readme = "README.md"
-homepage = "https://github.com/abevol/hostmcp"
 repository = "https://github.com/abevol/hostmcp"
 documentation = "https://github.com/abevol/hostmcp#readme"
 keywords = ["mcp", "cli", "daemon", "tunnel", "ai"]

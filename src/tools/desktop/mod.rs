@@ -270,7 +270,11 @@ async fn dispatch_pointer(_ctx: &ToolContext, action: &str, x: i32, y: i32) -> V
     }
 }
 
-async fn dispatch_type(_ctx: &ToolContext, text: &str, restore: bool) -> Value {
+async fn dispatch_type(
+    _ctx: &ToolContext,
+    text: &str,
+    #[cfg_attr(not(windows), allow(unused_variables))] restore: bool,
+) -> Value {
     let res = {
         #[cfg(windows)]
         { windows::type_text(text, restore).await }
@@ -285,7 +289,11 @@ async fn dispatch_type(_ctx: &ToolContext, text: &str, restore: bool) -> Value {
     }
 }
 
-async fn dispatch_keys(_ctx: &ToolContext, keys: &[String], hold_ms: u64) -> Value {
+async fn dispatch_keys(
+    _ctx: &ToolContext,
+    keys: &[String],
+    #[cfg_attr(not(windows), allow(unused_variables))] hold_ms: u64,
+) -> Value {
     let res = {
         #[cfg(windows)]
         { windows::press_keys(keys, hold_ms).await }

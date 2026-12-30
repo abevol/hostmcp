@@ -516,19 +516,26 @@ impl WorkspaceIndex {
         if !self.is_enabled() {
             return None;
         }
-        let path_norm = normalize_path_key(abs_path);
         let guard = self.roots.read().ok()?;
-        let mut best: Option<(usize, Arc<RootIndex>)> = None;
-        for (root_norm, idx) in guard.iter() {
-            if is_norm_path_inside(root_norm, &path_norm)
-                && best.as_ref().is_none_or(|(len, _)| root_norm.len() > *len)
-            {
-                best = Some((root_norm.len(), Arc::clone(idx)));
+        let lookup = |candidate: &Path| {
+            let path_norm = normalize_path_key(candidate);
+            let mut best: Option<(usize, Arc<RootIndex>)> = None;
+            for (root_norm, idx) in guard.iter() {
+                if is_norm_path_inside(root_norm, &path_norm)
+                    && best.as_ref().is_none_or(|(len, _)| root_norm.len() > *len)
+                {
+                    best = Some((root_norm.len(), Arc::clone(idx)));
+                }
             }
+            let (root_len, root_idx) = best?;
+            let rel = path_norm[root_len..].trim_start_matches('/').to_string();
+            Some((root_idx, rel))
+        };
+        if let Some(found) = lookup(abs_path) {
+            return Some(found);
         }
-        let (root_len, root_idx) = best?;
-        let rel = path_norm[root_len..].trim_start_matches('/').to_string();
-        Some((root_idx, rel))
+        let canonical = canonicalize_existing_prefix(abs_path);
+        lookup(&canonical)
     }
 
     pub fn get_or_build(
@@ -562,19 +569,20 @@ impl WorkspaceIndex {
         }
 
         // Only lazily index roots that are actual subdirectories inside allowed roots.
-        let root_norm = normalize_path_key(root);
+        let canonical_root = canonicalize_existing_prefix(root);
+        let root_norm = normalize_path_key(&canonical_root);
         let inside_allowed = st
             .allowed_roots_real_norm
             .iter()
             .any(|ar| is_norm_path_inside(ar, &root_norm));
-        if !inside_allowed || !root.is_dir() {
+        if !inside_allowed || !canonical_root.is_dir() {
             return None;
         }
 
         // Start OS watcher BEFORE taking the initial snapshot to prevent race gaps.
         let stop = Arc::new(AtomicBool::new(false));
         let root_index = Arc::new(RootIndex {
-            root: root.to_path_buf(),
+            root: canonical_root.clone(),
             root_norm: root_norm.clone(),
             cfg: cfg.clone(),
             epoch: AtomicU64::new(1),
@@ -604,7 +612,7 @@ impl WorkspaceIndex {
             *wg = watcher_guard;
         }
 
-        let built = build_meta_snapshot(root, st, self.budget_bytes)?;
+        let built = build_meta_snapshot(&canonical_root, st, self.budget_bytes)?;
         if let Ok(mut sg) = root_index.snapshot.write() {
             *sg = built;
         }
@@ -619,9 +627,9 @@ impl WorkspaceIndex {
         if !self.is_enabled() {
             return;
         }
-        let path_norm = normalize_path_key(abs_path);
-        let matching: Vec<(Arc<RootIndex>, String)> = {
-            let Ok(guard) = self.roots.read() else { return };
+        let collect_matches = |candidate: &Path| -> Vec<(Arc<RootIndex>, String)> {
+            let path_norm = normalize_path_key(candidate);
+            let Ok(guard) = self.roots.read() else { return Vec::new() };
             guard
                 .iter()
                 .filter(|(root_norm, _)| is_norm_path_inside(root_norm, &path_norm))
@@ -631,8 +639,15 @@ impl WorkspaceIndex {
                 })
                 .collect()
         };
+        let mut target_path = abs_path.to_path_buf();
+        let mut matching = collect_matches(abs_path);
+        if matching.is_empty() {
+            let canonical_abs = canonicalize_existing_prefix(abs_path);
+            matching = collect_matches(&canonical_abs);
+            target_path = canonical_abs;
+        }
         for (root_idx, rel) in matching {
-            update_single_entry(&root_idx, abs_path, &rel);
+            update_single_entry(&root_idx, &target_path, &rel);
         }
     }
 
@@ -666,7 +681,10 @@ fn update_single_entry(root_idx: &RootIndex, abs_path: &Path, norm_rel: &str) {
     let rel_key = make_rel_key(&rel);
 
     let cfg_st = root_idx.cfg.snapshot();
-    if is_norm_path_inside(&normalize_path_key(&cfg_st.runtime_dir), &normalize_path_key(abs_path)) {
+    if is_norm_path_inside(
+        &normalize_path_key(&canonicalize_existing_prefix(&cfg_st.runtime_dir)),
+        &normalize_path_key(abs_path),
+    ) {
         return;
     }
     if RuntimeConfig::assert_public_path_lexical(&cfg_st, abs_path).is_err() {
@@ -826,7 +844,7 @@ fn build_meta_snapshot(
 
     let (initial_in_browser, needs_full_lexical) = root_needs_full_lexical_check(st, root);
     let root_norm = normalize_path_key(root);
-    let runtime_dir_norm = normalize_path_key(&st.runtime_dir);
+    let runtime_dir_norm = normalize_path_key(&canonicalize_existing_prefix(&st.runtime_dir));
     let runtime_inside_root = is_norm_path_inside(&root_norm, &runtime_dir_norm);
 
     let mut stack: Vec<(PathBuf, String, bool)> = vec![(root.to_path_buf(), String::new(), initial_in_browser)];
