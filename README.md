@@ -100,28 +100,31 @@ Set `HOSTMCP_HOME` and `HOSTMCP_COORD_DIR` to isolate storage locations.
 
 ## Benchmarks
 
-Full benchmark comparing HostMCP `0.1.0` (`bf9c95c`, `rustc 1.99.1`) against LocalMCP-CLI `0.3.1` (`node v24.22.1`, invoked directly via `node bin/cli.js` to exclude Windows `.cmd` wrapper overhead) on Windows 11 Pro (AMD Ryzen 7 5800X, 16 logical threads, 63.9 GiB RAM), with `0` errors across all subtests:
+Full benchmark comparing HostMCP `0.1.0` (`rustc 1.99.1`, optimized working tree based on `2e5d50c`) against LocalMCP-CLI `0.3.1` (`node v24.22.1`, invoked directly via `node bin/cli.js` to exclude Windows `.cmd` wrapper overhead) on Windows 11 Pro (AMD Ryzen 7 5800X, 16 logical threads, 63.9 GiB RAM), with `0` errors across all subtests:
 
 | Metric | HostMCP | LocalMCP-CLI | Comparison |
 | :--- | ---: | ---: | ---: |
-| Artifact size / incl. `node.exe` | 5.14 MiB / 5.14 MiB | 31.45 MiB / 121.01 MiB | 6.11x / 23.52x smaller |
+| Artifact size / incl. `node.exe` | 5.22 MiB / 5.22 MiB | 31.45 MiB / 121.01 MiB | 6.03x / 23.20x smaller |
 | File count / runtime deps | 1 / 0 | 4,229 / Node.js >= 24 | Single static binary |
-| CLI `--version` p50 | 35.80 ms | 163.1 ms | 4.55x faster |
-| Stdio cold start to first `read_file` 4KB p50 | 46.41 ms | 1921.6 ms | 41.41x faster |
-| Foreground HTTP `/health` ready p50 | 48.50 ms | 443.7 ms | 9.15x faster |
-| Daemon `start` p50 | 88.96 ms | 634.6 ms | 7.13x faster |
-| Idle Working Set, Stdio / HTTP Daemon | 9.79 / 9.93 MiB | 131.30 / 82.91 MiB | 13.42x / 8.35x lower |
-| Peak Working Set, mixed stress c64 | 23.98 MiB | 115.01 MiB | 4.80x lower |
-| `GET /health` c64 | 63,878 QPS (0.941 ms p50) | 13,601 QPS (4.558 ms p50) | 4.70x QPS |
-| `tools/list` plain c16 | 15,665 QPS (0.928 ms p50) | 2,800 QPS (5.625 ms p50) | 5.59x QPS |
-| `computer_status` c16 | 3,123 QPS (4.892 ms p50) | 39 QPS (411.7 ms p50) | 80.41x QPS |
-| Core file ops (`read_file` 4KB / `write_file` 4KB / `edit_file` / `apply_patch`) p50 | 2.257–2.679 ms | 4.920–5.158 ms | 1.91x–2.19x faster |
-| `run_command` `hostname` p50 | 43.68 ms | 1094.2 ms | 25.05x faster |
-| Built-in content search, 2,000 files, literal / regex p50 | 1341.5 / 1358.1 ms | 9507.1 / 9302.6 ms | 7.09x / 6.85x faster |
-| Default repo search, `*.rs` / `ToolRegistry` p50 | 25.27 / 44.66 ms | 268.7 / 196.3 ms | 10.63x / 4.39x faster |
-| Mixed concurrent stress c64 | 395 QPS (70.46 ms p50) | 58 QPS (1516.8 ms p50) | 6.83x QPS / 21.53x p50 |
-
-LocalMCP-CLI is currently faster in two cases: pure built-in filename walk over 2,000 files (`551.3 ms` vs `973.7 ms` p50, due to per-entry `canonicalize_existing_prefix` in HostMCP's `assert_public_path`) and sequential stdio `tools/list` (`0.273 ms` vs `0.479 ms` p50, due to cached descriptors in LocalMCP-CLI).
+| CLI `--version` p50 | 36.04 ms | 165.2 ms | 4.58x faster |
+| Stdio cold start to first `read_file` 4KB p50 | 44.63 ms | 1934.7 ms | 43.35x faster |
+| Foreground HTTP `/health` ready p50 | 52.93 ms | 447.7 ms | 8.46x faster |
+| Daemon `start` p50 | 94.66 ms | 638.5 ms | 6.74x faster |
+| Idle Working Set, Stdio / HTTP Daemon | 9.90 / 10.44 MiB | 131.73 / 82.70 MiB | 13.30x / 7.92x lower |
+| Peak Working Set, mixed stress c64 | 28.98 MiB | 118.25 MiB | 4.08x lower |
+| `GET /health` c64 | 61,179 QPS (0.974 ms p50) | 13,048 QPS (4.775 ms p50) | 4.69x QPS |
+| `initialize` c16 | 50,207 QPS (0.297 ms p50) | 240 QPS (65.80 ms p50) | 209.47x QPS |
+| `tools/list` plain c16 | 33,987 QPS (0.426 ms p50) | 2,814 QPS (5.633 ms p50) | 12.08x QPS |
+| `computer_status` c16 | 46,276 QPS (0.319 ms p50) | 39 QPS (412.7 ms p50) | 1196.51x QPS |
+| Stdio `tools/list` seq p50 | 0.120 ms | 0.230 ms | 1.92x faster |
+| `list_directory` flat200 d1 / tree d3 p50 | 2.084 / 12.13 ms | 210.6 / 1149.8 ms | 101.08x / 94.78x faster |
+| Core file ops (`read_file` 4KB / `write_file` 4KB / `edit_file` / `apply_patch`) p50 | 0.375–1.091 ms | 4.590–5.286 ms | 4.78x–12.24x faster |
+| `read_file` batch 20 p50 | 6.511 ms | 66.54 ms | 10.22x faster |
+| `run_command` `hostname` p50 | 41.95 ms | 1045.8 ms | 24.93x faster |
+| Built-in filename search, 2,000 files p50 | 15.69 ms | 536.4 ms | 34.20x faster |
+| Built-in content search, 2,000 files, literal / regex p50 | 43.72 / 45.17 ms | 9336.9 / 9272.3 ms | 213.55x / 205.30x faster |
+| Default repo search, `*.rs` / `ToolRegistry` p50 | 3.344 / 3.397 ms | 257.8 / 180.6 ms | 77.09x / 53.17x faster |
+| Mixed concurrent stress c64 | 13,826 QPS (4.312 ms p50) | 59 QPS (1483.5 ms p50) | 235.10x QPS / 344.07x p50 |
 
 See the full report in [benchmarks/RESULTS.md](benchmarks/RESULTS.md), methodology and isolation details in [benchmarks/README.md](benchmarks/README.md), raw data in [benchmarks/results.json](benchmarks/results.json), and runner source in [examples/benchmark.rs](examples/benchmark.rs).
 

@@ -2625,7 +2625,7 @@ fn render_markdown(r: &BenchmarkReport) -> String {
                 sp.localmcp_warnings.join("；")
             };
             s.push_str(&format!(
-                "> 截断与告警 `{label}`：HostMCP `hasMore={}`，LocalMCP-CLI `truncated={}`，告警：`{}`。\n",
+                "> 截断与告警 {label}：HostMCP `hasMore={}`，LocalMCP-CLI `truncated={}`，告警：`{}`。\n",
                 sp.hostmcp_truncated, sp.localmcp_truncated, warn_text
             ));
         }
@@ -2689,11 +2689,43 @@ fn render_markdown(r: &BenchmarkReport) -> String {
 
     s.push_str("\n## 架构与误差边界\n\n");
     s.push_str("- **运行时与内存模型**：HostMCP 基于 Rust AOT 编译与 Tokio 多线程运行时，零外部运行时依赖、无 V8 冷启动与 GC 开销，在分发体积、冷启动、常驻内存及高并发 HTTP 吞吐方面具备显著优势。\n");
-    s.push_str("- **纯内置文件名搜索反向差异**：`search_files` 在 pure walk 模式下 HostMCP 慢于 LocalMCP-CLI，源码定位为 HostMCP `src/tools/search.rs` 的 `filter_entry` 对每个条目调用 `assert_public_path`，而 `src/core/config.rs` 内部在每个条目上执行双重 `canonicalize_existing_prefix`（目标路径与 `.env` 路径），在 Windows NTFS 上产生高频内核路径解析开销。\n");
-    s.push_str("- **纯内置内容搜索**：LocalMCP-CLI 在 `LOCAL_MCP_DISABLE_FAST_SEARCH=1` 时通过串行异步 `realpath + stat + readFile` 扫描 2,000 个文件，单次耗时逼近 10s 默认预算上限（`DEFAULT_CONTENT_SEARCH_TIMEOUT_MS=10_000`），易触发截断；HostMCP 在单线程同步 `WalkDir` + Rust `regex` 下仍快一个数量级。\n");
+    if r.tools.search_builtin_filename.p50_speedup >= 1.0 {
+        s.push_str(&format!(
+            "- **纯内置文件名搜索**：HostMCP 在 `rust-walk` 模式下已实现零 `canonicalize` 词法安全校验（`assert_public_dir_entry`），纯遍历 p50 达 `{} ms`（LocalMCP-CLI `{} ms`，`{}`）。\n",
+            fmt_ms(r.tools.search_builtin_filename.hostmcp.p50_ms),
+            fmt_ms(r.tools.search_builtin_filename.localmcp.p50_ms),
+            fmt_ratio(r.tools.search_builtin_filename.p50_speedup),
+        ));
+    } else {
+        s.push_str(&format!(
+            "- **纯内置文件名搜索反向差异**：`search_files` 在 pure walk 模式下 HostMCP p50 为 `{} ms`（LocalMCP-CLI `{} ms`，`{}`），受 Windows NTFS 单条目路径校验与遍历开销影响。\n",
+            fmt_ms(r.tools.search_builtin_filename.hostmcp.p50_ms),
+            fmt_ms(r.tools.search_builtin_filename.localmcp.p50_ms),
+            fmt_ratio(r.tools.search_builtin_filename.p50_speedup),
+        ));
+    }
+    s.push_str(&format!(
+        "- **纯内置内容搜索**：LocalMCP-CLI 在 `LOCAL_MCP_DISABLE_FAST_SEARCH=1` 时通过串行异步 `realpath + stat + readFile` 扫描 2,000 个文件，单次耗时逼近 10s 默认预算上限（`DEFAULT_CONTENT_SEARCH_TIMEOUT_MS=10_000`）；HostMCP 使用 `std::thread::scope` 并行扫描与整文件正则预过滤（字面量 `{}` / 正则 `{}`）。\n",
+        fmt_ratio(r.tools.search_builtin_content_literal.p50_speedup),
+        fmt_ratio(r.tools.search_builtin_content_regex.p50_speedup),
+    ));
     s.push_str("- **开箱默认搜索**：HostMCP 与 LocalMCP-CLI 在 `*.rs` 文件名搜索下分别走 `everything-http` 与 `everything` 索引；仓库内容搜索中 LocalMCP-CLI 默认派生外部 `rg.exe`（ripgrep），在小中型仓库下进程创建开销高于 HostMCP 的内置 `rust-walk`。\n");
-    s.push_str("- **Stdio `tools/list` 差异**：HostMCP 的 `ToolRegistry::descriptors_for` 每次请求重新构造工具描述符 JSON 并检测桌面可用性，而 LocalMCP-CLI 缓存了序列化描述符，因此纯顺序 Stdio `tools/list` 中 LocalMCP-CLI 延迟略低。\n");
-    s.push_str("- **`computer_status` 差异**：LocalMCP-CLI 在 `src/tools/system.js` 每次调用均同步执行 `loadGuideState` 与 `discoverLocalSkills` 扫描本地文件与技能目录，在高并发下迅速阻塞单线程事件循环。\n");
+    if r.protocol.stdio_tools_list_seq.p50_speedup >= 1.0 {
+        s.push_str(&format!(
+            "- **Stdio `tools/list`**：HostMCP 通过 `ToolRegistry::descriptors_json_for` 缓存预序列化描述符数组并直接输出原始 JSON 帧，顺序 p50 为 `{} ms`（LocalMCP-CLI `{} ms`，`{}`）。\n",
+            fmt_ms(r.protocol.stdio_tools_list_seq.hostmcp.p50_ms),
+            fmt_ms(r.protocol.stdio_tools_list_seq.localmcp.p50_ms),
+            fmt_ratio(r.protocol.stdio_tools_list_seq.p50_speedup),
+        ));
+    } else {
+        s.push_str(&format!(
+            "- **Stdio `tools/list` 差异**：纯顺序 Stdio `tools/list` 中 HostMCP p50 为 `{} ms`，LocalMCP-CLI 为 `{} ms`（`{}`）。\n",
+            fmt_ms(r.protocol.stdio_tools_list_seq.hostmcp.p50_ms),
+            fmt_ms(r.protocol.stdio_tools_list_seq.localmcp.p50_ms),
+            fmt_ratio(r.protocol.stdio_tools_list_seq.p50_speedup),
+        ));
+    }
+    s.push_str("- **`computer_status` 差异**：HostMCP 缓存了静态主机名、Shell 探测、Windows Session ID 及 500ms 窗口的 `GUIDE.md` 状态；LocalMCP-CLI 在 `src/tools/system.js` 每次调用均同步扫描本地 `GUIDE` 与技能目录，在高并发下迅速阻塞单线程事件循环。\n");
     s.push_str("- **`run_command` 差异**：LocalMCP-CLI 在 Windows 下每次执行 `run_command`（非 `keep_background`）都会在 `killSpawnedTree` 中无条件调用 `reapWindowsDescendantsAsync`，派生 `powershell.exe` 运行 WMI 查询 `Win32_Process` 清理潜在子进程，即使 `hostname.exe` 已正常退出也引入约 1s 额外延迟；HostMCP 直接等待子进程退出。\n");
     s
 }

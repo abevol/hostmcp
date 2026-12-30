@@ -1,16 +1,16 @@
 # HostMCP 与 LocalMCP-CLI 性能基准报告
 
-- 生成时间：`2026-12-30T05:42:29.179669+00:00`
+- 生成时间：`2026-12-30T06:25:19.520782300+00:00`
 - 运行模式：`全量实测`
-- HostMCP 版本：`hostmcp 0.1.0`（Git `bf9c95c`）
+- HostMCP 版本：`hostmcp 0.1.0`（Git `2e5d50c`）
 - LocalMCP-CLI 版本：`0.3.1`
 
 ## 核心结论
 
-- **分发体积**：HostMCP 单二进制 `5.14 MiB`（零运行时依赖），仅为 LocalMCP-CLI 包体 `31.45 MiB` 的 `1/6.11`；计入 Node.js 运行时 `89.56 MiB` 后为 `1/23.52`。
-- **冷启动速度**：`--version` p50 提速 `4.55x`，Stdio 首次 `read_file` 提速 `41.41x`，前台 HTTP `/health` 就绪提速 `9.15x`，Daemon `start` 提速 `7.13x`。
-- **内存占用**：Stdio 空闲 Working Set 为 `9.79 MiB` vs `131.30 MiB`（节省 `13.42x`）；HTTP Daemon 空闲 Working Set 为 `9.93 MiB` vs `82.91 MiB`（节省 `8.35x`）。
-- **高并发吞吐**：`GET /health` c64 吞吐 `63878` vs `13601` QPS（`4.70x`）；混合业务压测 c64 吞吐 `395` vs `58` QPS（`6.83x`）。
+- **分发体积**：HostMCP 单二进制 `5.22 MiB`（零运行时依赖），仅为 LocalMCP-CLI 包体 `31.45 MiB` 的 `1/6.03`；计入 Node.js 运行时 `89.56 MiB` 后为 `1/23.20`。
+- **冷启动速度**：`--version` p50 提速 `4.58x`，Stdio 首次 `read_file` 提速 `43.35x`，前台 HTTP `/health` 就绪提速 `8.46x`，Daemon `start` 提速 `6.74x`。
+- **内存占用**：Stdio 空闲 Working Set 为 `9.90 MiB` vs `131.73 MiB`（节省 `13.30x`）；HTTP Daemon 空闲 Working Set 为 `10.44 MiB` vs `82.70 MiB`（节省 `7.92x`）。
+- **高并发吞吐**：`GET /health` c64 吞吐 `61179` vs `13048` QPS（`4.69x`）；混合业务压测 c64 吞吐 `13826` vs `59` QPS（`235.10x`）。
 
 ## 测试环境与公平性说明
 
@@ -28,8 +28,8 @@
 
 | 指标 | HostMCP | LocalMCP-CLI | 体积比 |
 | :--- | ---: | ---: | ---: |
-| 核心产物大小 | 5.14 MiB | 31.45 MiB | 6.11x |
-| 含 Node.js 运行时总大小 | 5.14 MiB | 121.01 MiB | 23.52x |
+| 核心产物大小 | 5.22 MiB | 31.45 MiB | 6.03x |
+| 含 Node.js 运行时总大小 | 5.22 MiB | 121.01 MiB | 23.20x |
 | 文件数量 | 1 | 4229 | - |
 | 外部运行时依赖 | 0 | Node.js >= 24 | - |
 
@@ -37,26 +37,26 @@
 
 | 场景 | HostMCP p50 | LocalMCP-CLI p50 | p50 提速 | HostMCP p95 | LocalMCP-CLI p95 | HostMCP mean | LocalMCP-CLI mean |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| CLI `--version` | 35.80 ms | 163.1 ms | 4.55x | 37.06 ms | 176.5 ms | 35.80 | 166.6 |
-| Stdio 首次 `initialize` | 39.62 ms | 1882.9 ms | 47.52x | 50.17 ms | 2313.3 ms | 41.45 | 1942.3 |
-| Stdio 首次 `tools/list` | 40.44 ms | 1885.0 ms | 46.62x | 51.23 ms | 2316.7 ms | 42.28 | 1944.6 |
-| Stdio 首次 `read_file` 4KB | 46.41 ms | 1921.6 ms | 41.41x | 58.41 ms | 2358.8 ms | 48.72 | 1982.2 |
-| 前台 HTTP `/health` 就绪 | 48.50 ms | 443.7 ms | 9.15x | 51.19 ms | 457.9 ms | 48.66 | 444.8 |
-| Daemon `start` | 88.96 ms | 634.6 ms | 7.13x | 90.68 ms | 709.0 ms | 88.73 | 644.4 |
-| Daemon `status` | 38.73 ms | 178.9 ms | 4.62x | 42.22 ms | 187.2 ms | 39.17 | 180.1 |
-| Daemon `stop` | 91.97 ms | 188.5 ms | 2.05x | 104.7 ms | 206.3 ms | 96.01 | 191.4 |
+| CLI `--version` | 36.04 ms | 165.2 ms | 4.58x | 40.60 ms | 171.8 ms | 37.13 | 164.1 |
+| Stdio 首次 `initialize` | 43.70 ms | 1890.7 ms | 43.27x | 45.74 ms | 2014.5 ms | 43.89 | 1913.3 |
+| Stdio 首次 `tools/list` | 44.17 ms | 1892.9 ms | 42.86x | 46.21 ms | 2016.6 ms | 44.34 | 1915.4 |
+| Stdio 首次 `read_file` 4KB | 44.63 ms | 1934.7 ms | 43.35x | 46.69 ms | 2055.4 ms | 44.79 | 1953.7 |
+| 前台 HTTP `/health` 就绪 | 52.93 ms | 447.7 ms | 8.46x | 62.52 ms | 453.4 ms | 55.00 | 448.5 |
+| Daemon `start` | 94.66 ms | 638.5 ms | 6.74x | 104.7 ms | 663.0 ms | 98.09 | 640.6 |
+| Daemon `status` | 38.96 ms | 178.9 ms | 4.59x | 39.87 ms | 182.4 ms | 38.93 | 179.6 |
+| Daemon `stop` | 98.89 ms | 189.6 ms | 1.92x | 106.9 ms | 197.6 ms | 99.54 | 191.3 |
 
-> 补充参考：Windows `.cmd` 包装器执行 `localmcp-cli.cmd --version` 的 p50 为 `184.3 ms`、p95 为 `194.0 ms`、mean 为 `185.0 ms`。
+> 补充参考：Windows `.cmd` 包装器执行 `localmcp-cli.cmd --version` 的 p50 为 `196.0 ms`、p95 为 `206.5 ms`、mean 为 `194.6 ms`。
 
 ## 内存占用
 
 | 场景 | HostMCP Working Set | LocalMCP-CLI Working Set | HostMCP Private | LocalMCP-CLI Private |
 | :--- | ---: | ---: | ---: | ---: |
-| Stdio 空闲 | 9.79 MiB | 131.30 MiB | 2.58 MiB | 92.50 MiB |
-| HTTP Daemon 空闲 | 9.93 MiB | 82.91 MiB | 2.47 MiB | 45.39 MiB |
-| 混合压测 c16 峰值 | 22.67 MiB | 111.62 MiB | 15.31 MiB | 103.91 MiB |
-| 混合压测 c64 峰值 | 23.98 MiB | 115.01 MiB | 16.02 MiB | 107.14 MiB |
-| 混合压测 c64 结束 | 21.94 MiB | 95.70 MiB | 14.64 MiB | 86.64 MiB |
+| Stdio 空闲 | 9.90 MiB | 131.73 MiB | 2.93 MiB | 92.82 MiB |
+| HTTP Daemon 空闲 | 10.44 MiB | 82.70 MiB | 2.98 MiB | 44.82 MiB |
+| 混合压测 c16 峰值 | 22.75 MiB | 107.10 MiB | 17.34 MiB | 99.50 MiB |
+| 混合压测 c64 峰值 | 28.98 MiB | 118.25 MiB | 28.74 MiB | 112.06 MiB |
+| 混合压测 c64 结束 | 24.29 MiB | 110.11 MiB | 20.20 MiB | 103.74 MiB |
 
 ## 协议层微基准
 
@@ -64,47 +64,47 @@
 
 | 场景 | HostMCP p50 | LocalMCP-CLI p50 | p50 提速 | HostMCP RPS | LocalMCP-CLI RPS | RPS 比 | p95 H / L |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| HTTP `GET /health` c1 | 0.104 ms | 0.135 ms | 1.29x | 8951 | 7092 | 1.26x | 0.142 / 0.178 |
-| HTTP `GET /health` c16 | 0.243 ms | 1.243 ms | 5.13x | 62261 | 12123 | 5.14x | 0.361 / 1.742 |
-| HTTP `GET /health` c64 | 0.941 ms | 4.558 ms | 4.84x | 63878 | 13601 | 4.70x | 1.509 / 5.568 |
-| HTTP `initialize` c1 | 2.457 ms | 3.249 ms | 1.32x | 408 | 304 | 1.34x | 2.862 / 4.011 |
-| HTTP `initialize` c16 | 17.31 ms | 64.65 ms | 3.74x | 849 | 242 | 3.50x | 26.75 / 73.19 |
-| HTTP `tools/list` 无压缩 c1 | 0.434 ms | 0.480 ms | 1.11x | 2136 | 1920 | 1.11x | 0.525 / 0.582 |
-| HTTP `tools/list` 无压缩 c16 | 0.928 ms | 5.625 ms | 6.06x | 15665 | 2800 | 5.59x | 1.416 / 6.208 |
-| HTTP `tools/list` gzip c16 | 1.303 ms | 7.494 ms | 5.75x | 11328 | 2023 | 5.60x | 2.104 / 10.98 |
-| HTTP `computer_status` c1 | 2.196 ms | 25.86 ms | 11.77x | 444 | 38 | 11.67x | 2.583 / 29.33 |
-| HTTP `computer_status` c16 | 4.892 ms | 411.7 ms | 84.17x | 3123 | 39 | 80.41x | 6.752 / 424.0 |
-| Stdio `tools/list` 顺序 | 0.479 ms | 0.273 ms | 0.57x | 1947 | 3152 | 0.62x | 0.600 / 0.327 |
-| Stdio `read_file` 4KB 顺序 | 2.093 ms | 4.496 ms | 2.15x | 472 | 221 | 2.14x | 2.339 / 4.966 |
+| HTTP `GET /health` c1 | 0.098 ms | 0.132 ms | 1.34x | 9420 | 7152 | 1.32x | 0.135 / 0.175 |
+| HTTP `GET /health` c16 | 0.240 ms | 1.210 ms | 5.04x | 62528 | 12612 | 4.96x | 0.365 / 1.624 |
+| HTTP `GET /health` c64 | 0.974 ms | 4.775 ms | 4.90x | 61179 | 13048 | 4.69x | 1.635 / 6.000 |
+| HTTP `initialize` c1 | 0.126 ms | 2.979 ms | 23.56x | 7488 | 305 | 24.53x | 0.164 / 4.279 |
+| HTTP `initialize` c16 | 0.297 ms | 65.80 ms | 221.32x | 50207 | 240 | 209.47x | 0.477 / 75.42 |
+| HTTP `tools/list` 无压缩 c1 | 0.173 ms | 0.491 ms | 2.83x | 4842 | 1868 | 2.59x | 0.238 / 0.610 |
+| HTTP `tools/list` 无压缩 c16 | 0.426 ms | 5.633 ms | 13.21x | 33987 | 2814 | 12.08x | 0.601 / 6.279 |
+| HTTP `tools/list` gzip c16 | 0.912 ms | 7.156 ms | 7.84x | 15960 | 2155 | 7.40x | 1.562 / 9.865 |
+| HTTP `computer_status` c1 | 0.164 ms | 26.27 ms | 160.27x | 5677 | 38 | 149.97x | 0.222 / 28.22 |
+| HTTP `computer_status` c16 | 0.319 ms | 412.7 ms | 1295.68x | 46276 | 39 | 1196.51x | 0.462 / 423.6 |
+| Stdio `tools/list` 顺序 | 0.120 ms | 0.230 ms | 1.92x | 6593 | 3601 | 1.83x | 0.175 / 0.309 |
+| Stdio `read_file` 4KB 顺序 | 0.309 ms | 4.635 ms | 15.02x | 3120 | 213 | 14.63x | 0.388 / 5.207 |
 
 ## 核心工具真实负载
 
 | 工具负载 | HostMCP p50 | LocalMCP-CLI p50 | p50 提速 | HostMCP RPS | LocalMCP-CLI RPS | RPS 比 | p95 H / L |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `list_directory` flat200 d1 | 106.8 ms | 211.0 ms | 1.98x | 9 | 5 | 1.99x | 119.6 / 259.5 |
-| `list_directory` tree d3 | 520.3 ms | 1156.3 ms | 2.22x | 2 | 1 | 2.24x | 530.6 / 1202.5 |
-| `read_file` 4KB | 2.257 ms | 4.944 ms | 2.19x | 432 | 200 | 2.16x | 2.677 / 5.838 |
-| `read_file` 512KB | 4.647 ms | 8.201 ms | 1.76x | 213 | 119 | 1.79x | 5.241 / 9.545 |
-| `read_file` 行范围 5000..5200 | 2.537 ms | 6.005 ms | 2.37x | 385 | 157 | 2.46x | 2.999 / 8.788 |
-| `read_file` 批量 20 文件 | 31.18 ms | 66.09 ms | 2.12x | 32 | 15 | 2.12x | 32.39 / 69.26 |
-| `write_file` 4KB | 2.566 ms | 4.920 ms | 1.92x | 386 | 201 | 1.92x | 2.855 / 5.418 |
-| `write_file` 256KB | 3.476 ms | 6.532 ms | 1.88x | 284 | 152 | 1.87x | 3.902 / 7.151 |
-| `edit_file` 字符串替换 64KB | 2.679 ms | 5.114 ms | 1.91x | 365 | 193 | 1.89x | 3.364 / 5.639 |
-| `apply_patch` Codex 64KB | 2.667 ms | 5.158 ms | 1.93x | 370 | 192 | 1.93x | 2.970 / 5.715 |
-| `run_command` hostname | 43.68 ms | 1094.2 ms | 25.05x | 23 | 1 | 25.26x | 46.03 / 1215.7 |
+| `list_directory` flat200 d1 | 2.084 ms | 210.6 ms | 101.08x | 463 | 5 | 97.64x | 2.348 / 215.5 |
+| `list_directory` tree d3 | 12.13 ms | 1149.8 ms | 94.78x | 81 | 1 | 93.44x | 12.60 / 1165.2 |
+| `read_file` 4KB | 0.375 ms | 4.590 ms | 12.24x | 2577 | 215 | 11.96x | 0.457 / 5.269 |
+| `read_file` 512KB | 2.815 ms | 7.871 ms | 2.80x | 348 | 123 | 2.83x | 3.449 / 9.774 |
+| `read_file` 行范围 5000..5200 | 0.817 ms | 5.924 ms | 7.26x | 1234 | 158 | 7.80x | 0.987 / 8.705 |
+| `read_file` 批量 20 文件 | 6.511 ms | 66.54 ms | 10.22x | 152 | 15 | 10.15x | 6.986 / 68.51 |
+| `write_file` 4KB | 0.829 ms | 5.051 ms | 6.10x | 1174 | 196 | 5.99x | 0.980 / 5.571 |
+| `write_file` 256KB | 2.255 ms | 6.588 ms | 2.92x | 450 | 151 | 2.98x | 2.596 / 7.483 |
+| `edit_file` 字符串替换 64KB | 0.975 ms | 5.286 ms | 5.42x | 998 | 188 | 5.32x | 1.141 / 5.886 |
+| `apply_patch` Codex 64KB | 1.091 ms | 5.220 ms | 4.78x | 908 | 191 | 4.76x | 1.228 / 5.745 |
+| `run_command` hostname | 41.95 ms | 1045.8 ms | 24.93x | 24 | 1 | 24.84x | 43.33 / 1058.9 |
 
 ## 文件与内容搜索
 
 | 搜索场景 | HostMCP p50 | LocalMCP-CLI p50 | p50 提速 | HostMCP 引擎 | LocalMCP-CLI 引擎 | HostMCP 命中 | LocalMCP-CLI 命中 |
 | :--- | ---: | ---: | ---: | :--- | :--- | ---: | ---: |
-| 纯内置 文件名 `*module_04*.ts` | 973.7 ms | 551.3 ms | 0.57x | `rust-walk` | `walk` | 50 / 100 | 50 |
-| 纯内置 内容字面量 | 1341.5 ms | 9507.1 ms | 7.09x | `rust-walk` | `walk` | 50 / 50 | 50 |
-| 纯内置 内容正则 | 1358.1 ms | 9302.6 ms | 6.85x | `rust-walk` | `walk` | 40 / 40 | 40 |
-| 开箱默认 仓库文件名 `*.rs` | 25.27 ms | 268.7 ms | 10.63x | `everything-http` | `everything` | 43 / 43 | 43 |
-| 开箱默认 仓库内容 `ToolRegistry` | 44.66 ms | 196.3 ms | 4.39x | `rust-walk` | `ripgrep` | 11 / 11 | 27 |
+| 纯内置 文件名 `*module_04*.ts` | 15.69 ms | 536.4 ms | 34.20x | `rust-walk` | `walk` | 50 / 100 | 50 |
+| 纯内置 内容字面量 | 43.72 ms | 9336.9 ms | 213.55x | `rust-walk` | `walk` | 50 / 50 | 50 |
+| 纯内置 内容正则 | 45.17 ms | 9272.3 ms | 205.30x | `rust-walk` | `walk` | 40 / 40 | 40 |
+| 开箱默认 仓库文件名 `*.rs` | 3.344 ms | 257.8 ms | 77.09x | `everything-http` | `everything` | 43 / 43 | 43 |
+| 开箱默认 仓库内容 `ToolRegistry` | 3.397 ms | 180.6 ms | 53.17x | `rust-walk` | `ripgrep` | 12 / 12 | 30 |
 
 > 注：内容搜索中 HostMCP 的命中数为匹配文件数（格式 `count / total`），LocalMCP-CLI 的命中数为匹配行数。
-> 截断与告警 `纯内置 文件名 `*module_04*.ts``：HostMCP `hasMore=true`，LocalMCP-CLI `truncated=true`，告警：`无`。
+> 截断与告警 纯内置 文件名 `*module_04*.ts`：HostMCP `hasMore=true`，LocalMCP-CLI `truncated=true`，告警：`无`。
 
 ## 高并发混合压测
 
@@ -112,13 +112,13 @@
 
 | 压测级别 | HostMCP p50 | LocalMCP-CLI p50 | p50 提速 | HostMCP RPS | LocalMCP-CLI RPS | RPS 比 | p95 H / L |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 混合压测 c16 | 8.283 ms | 351.4 ms | 42.43x | 395 | 58 | 6.76x | 339.5 / 562.6 |
-| 混合压测 c64 | 70.46 ms | 1516.8 ms | 21.53x | 395 | 58 | 6.83x | 647.0 / 2050.4 |
+| 混合压测 c16 | 0.868 ms | 351.4 ms | 404.94x | 13951 | 59 | 238.03x | 3.007 / 569.4 |
+| 混合压测 c64 | 4.312 ms | 1483.5 ms | 344.07x | 13826 | 59 | 235.10x | 11.21 / 2026.3 |
 
 | 压测级别 | HostMCP p99 | LocalMCP-CLI p99 | HostMCP max | LocalMCP-CLI max | 错误数 H / L |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 混合压测 c16 | 663.1 ms | 643.2 ms | 667.0 ms | 669.4 ms | 0 / 0 |
-| 混合压测 c64 | 815.5 ms | 2124.1 ms | 1184.0 ms | 2229.6 ms | 0 / 0 |
+| 混合压测 c16 | 4.629 ms | 625.4 ms | 5.109 ms | 655.7 ms | 0 / 0 |
+| 混合压测 c64 | 13.39 ms | 2042.5 ms | 17.63 ms | 2204.1 ms | 0 / 0 |
 
 ## 错误明细
 
@@ -127,9 +127,9 @@
 ## 架构与误差边界
 
 - **运行时与内存模型**：HostMCP 基于 Rust AOT 编译与 Tokio 多线程运行时，零外部运行时依赖、无 V8 冷启动与 GC 开销，在分发体积、冷启动、常驻内存及高并发 HTTP 吞吐方面具备显著优势。
-- **纯内置文件名搜索反向差异**：`search_files` 在 pure walk 模式下 HostMCP 慢于 LocalMCP-CLI，源码定位为 HostMCP `src/tools/search.rs` 的 `filter_entry` 对每个条目调用 `assert_public_path`，而 `src/core/config.rs` 内部在每个条目上执行双重 `canonicalize_existing_prefix`（目标路径与 `.env` 路径），在 Windows NTFS 上产生高频内核路径解析开销。
-- **纯内置内容搜索**：LocalMCP-CLI 在 `LOCAL_MCP_DISABLE_FAST_SEARCH=1` 时通过串行异步 `realpath + stat + readFile` 扫描 2,000 个文件，单次耗时逼近 10s 默认预算上限（`DEFAULT_CONTENT_SEARCH_TIMEOUT_MS=10_000`），易触发截断；HostMCP 在单线程同步 `WalkDir` + Rust `regex` 下仍快一个数量级。
+- **纯内置文件名搜索**：HostMCP 在 `rust-walk` 模式下已实现零 `canonicalize` 词法安全校验（`assert_public_dir_entry`），纯遍历 p50 达 `15.69 ms`（LocalMCP-CLI `536.4 ms`，`34.20x`）。
+- **纯内置内容搜索**：LocalMCP-CLI 在 `LOCAL_MCP_DISABLE_FAST_SEARCH=1` 时通过串行异步 `realpath + stat + readFile` 扫描 2,000 个文件，单次耗时逼近 10s 默认预算上限（`DEFAULT_CONTENT_SEARCH_TIMEOUT_MS=10_000`）；HostMCP 使用 `std::thread::scope` 并行扫描与整文件正则预过滤（字面量 `213.55x` / 正则 `205.30x`）。
 - **开箱默认搜索**：HostMCP 与 LocalMCP-CLI 在 `*.rs` 文件名搜索下分别走 `everything-http` 与 `everything` 索引；仓库内容搜索中 LocalMCP-CLI 默认派生外部 `rg.exe`（ripgrep），在小中型仓库下进程创建开销高于 HostMCP 的内置 `rust-walk`。
-- **Stdio `tools/list` 差异**：HostMCP 的 `ToolRegistry::descriptors_for` 每次请求重新构造工具描述符 JSON 并检测桌面可用性，而 LocalMCP-CLI 缓存了序列化描述符，因此纯顺序 Stdio `tools/list` 中 LocalMCP-CLI 延迟略低。
-- **`computer_status` 差异**：LocalMCP-CLI 在 `src/tools/system.js` 每次调用均同步执行 `loadGuideState` 与 `discoverLocalSkills` 扫描本地文件与技能目录，在高并发下迅速阻塞单线程事件循环。
+- **Stdio `tools/list`**：HostMCP 通过 `ToolRegistry::descriptors_json_for` 缓存预序列化描述符数组并直接输出原始 JSON 帧，顺序 p50 为 `0.120 ms`（LocalMCP-CLI `0.230 ms`，`1.92x`）。
+- **`computer_status` 差异**：HostMCP 缓存了静态主机名、Shell 探测、Windows Session ID 及 500ms 窗口的 `GUIDE.md` 状态；LocalMCP-CLI 在 `src/tools/system.js` 每次调用均同步扫描本地 `GUIDE` 与技能目录，在高并发下迅速阻塞单线程事件循环。
 - **`run_command` 差异**：LocalMCP-CLI 在 Windows 下每次执行 `run_command`（非 `keep_background`）都会在 `killSpawnedTree` 中无条件调用 `reapWindowsDescendantsAsync`，派生 `powershell.exe` 运行 WMI 查询 `Win32_Process` 清理潜在子进程，即使 `hostname.exe` 已正常退出也引入约 1s 额外延迟；HostMCP 直接等待子进程退出。
