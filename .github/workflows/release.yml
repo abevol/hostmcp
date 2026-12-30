@@ -309,7 +309,7 @@ jobs:
             exit 0
           fi
           git commit -m "hostmcp ${VERSION}"
-          git push origin HEAD:main
+          git push origin HEAD
 
   publish-scoop:
     name: Update Scoop Bucket
@@ -345,7 +345,7 @@ jobs:
             exit 0
           fi
           git commit -m "hostmcp: Update to version ${VERSION}"
-          git push origin HEAD:main
+          git push origin HEAD
 
   publish-crates:
     name: Publish to crates.io
