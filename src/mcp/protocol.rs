@@ -108,3 +108,82 @@ pub fn jsonrpc_ok(id: Value, result: Value) -> Value {
         "result": result,
     })
 }
+
+pub fn write_json_escaped_str(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0x08 => Some(b"\\b"),
+            0x0c => Some(b"\\f"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if last < i {
+            out.extend_from_slice(&bytes[last..i]);
+        }
+        if let Some(seq) = esc {
+            out.extend_from_slice(seq);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0xf) as usize]]);
+        }
+        last = i + 1;
+    }
+    if last < bytes.len() {
+        out.extend_from_slice(&bytes[last..]);
+    }
+    out.push(b'"');
+}
+
+pub fn encode_ok_json_result(structured_json: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(structured_json.len() * 2 + 80);
+    out.extend_from_slice(b"{\"content\":[{\"type\":\"text\",\"text\":");
+    let text = std::str::from_utf8(structured_json).unwrap_or("{}");
+    write_json_escaped_str(&mut out, text);
+    out.extend_from_slice(b"}],\"structuredContent\":");
+    out.extend_from_slice(structured_json);
+    out.push(b'}');
+    out
+}
+
+pub fn encode_ok_text_and_struct(text: &str, structured_json: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + structured_json.len() + 80);
+    out.extend_from_slice(b"{\"content\":[{\"type\":\"text\",\"text\":");
+    write_json_escaped_str(&mut out, text);
+    out.extend_from_slice(b"}],\"structuredContent\":");
+    out.extend_from_slice(structured_json);
+    out.push(b'}');
+    out
+}
+
+pub fn encode_error_result(message: &str, code: Option<&str>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(message.len() * 2 + 96);
+    out.extend_from_slice(b"{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":");
+    write_json_escaped_str(&mut out, message);
+    out.extend_from_slice(b"}]");
+    if let Some(c) = code {
+        out.extend_from_slice(b",\"structuredContent\":{\"ok\":false,\"code\":");
+        write_json_escaped_str(&mut out, c);
+        out.extend_from_slice(b",\"error\":");
+        write_json_escaped_str(&mut out, message);
+        out.push(b'}');
+    }
+    out.push(b'}');
+    out
+}
+
+pub fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2 + 32), Compression::fast());
+    enc.write_all(raw).ok()?;
+    enc.finish().ok()
+}

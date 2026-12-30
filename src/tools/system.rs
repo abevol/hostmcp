@@ -313,17 +313,18 @@ impl ToolHandler for RunCommandTool {
         json!({
             "name": "run_command",
             "title": "Run command",
-            "description": "Preferred: run argv directly without a shell; enforces SAFE_EXECUTABLES unless ALLOW_UNSAFE_SHELL=1.",
+            "description": "Run argv directly without shell (SAFE_EXECUTABLES enforced) or manage background jobs.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true, "idempotentHint": false },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["command"],
                 "properties": {
                     "command": { "type": "array", "minItems": 1, "items": { "type": "string" } },
                     "cwd": { "type": "string" },
                     "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120000 },
                     "keep_background": { "type": "boolean" },
+                    "jobAction": { "type": "string", "enum": ["status", "output", "kill", "list"] },
+                    "jobId": { "type": "string" },
                     "control_pin": { "type": "string" }
                 }
             }
@@ -336,6 +337,13 @@ impl ToolHandler for RunCommandTool {
             let st = ctx.config.snapshot();
             if let Err(e) = ctx.auth.require_capability("ALLOW_SHELL", st.allow_shell, pin, &ctx.auth_ctx) {
                 return error_result(e.message, Some(e.code));
+            }
+            if let Some(job_action) = args.get("jobAction").and_then(|v| v.as_str()) {
+                let job_id = args.get("jobId").and_then(|v| v.as_str());
+                return match ctx.config.job_manager().handle_action(job_action, job_id) {
+                    Ok(payload) => ok_result(payload.to_string(), Some(payload)),
+                    Err((code, msg)) => error_result(msg, Some(code)),
+                };
             }
             let Some(arr) = args.get("command").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) else {
                 return error_result("command must be a non-empty array of strings.", Some("INVALID_ARGUMENTS"));
@@ -377,8 +385,14 @@ impl ToolHandler for RunCommandTool {
                 c
             };
             cmd.current_dir(&work_dir).envs(child_environment(None));
+            if keep_bg {
+                return match ctx.config.job_manager().spawn_job(cmd, parts.join(" ")) {
+                    Ok(payload) => ok_result(payload.to_string(), Some(payload)),
+                    Err(msg) => error_result(msg, Some("JOB_LIMIT_REACHED")),
+                };
+            }
 
-            match spawn_collected(cmd, timeout_ms, st.max_command_output_chars, keep_bg).await {
+            match spawn_collected(cmd, timeout_ms, st.max_command_output_chars, false).await {
                 Ok((exit_code, timed_out, stdout, out_t, stderr, err_t)) => {
                     let mut payload = json!({
                         "command": parts,
@@ -436,12 +450,11 @@ impl ToolHandler for RunShellTool {
         json!({
             "name": "run_shell",
             "title": "Run shell",
-            "description": "Run shell script for pipes or multi-step commands; prefer run_command when possible.",
+            "description": "Run shell script (pipes/multi-step) or manage background jobs; prefer run_command for simple argv.",
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": true, "idempotentHint": false },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["command"],
                 "properties": {
                     "command": { "type": "string", "minLength": 1 },
                     "cwd": { "type": "string" },
@@ -451,6 +464,8 @@ impl ToolHandler for RunShellTool {
                     "strict": { "type": "boolean" },
                     "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120000 },
                     "keep_background": { "type": "boolean" },
+                    "jobAction": { "type": "string", "enum": ["status", "output", "kill", "list"] },
+                    "jobId": { "type": "string" },
                     "control_pin": { "type": "string" }
                 }
             }
@@ -489,6 +504,13 @@ impl ToolHandler for RunShellTool {
                 return error_result(e.message, Some(e.code));
             }
 
+            if let Some(job_action) = args.get("jobAction").and_then(|v| v.as_str()) {
+                let job_id = args.get("jobId").and_then(|v| v.as_str());
+                return match ctx.config.job_manager().handle_action(job_action, job_id) {
+                    Ok(payload) => ok_result(payload.to_string(), Some(payload)),
+                    Err((code, msg)) => error_result(msg, Some(code)),
+                };
+            }
             let custom_env = match validate_custom_env(args.get("env")) {
                 Ok(m) => m,
                 Err(msg) => return error_result(msg, Some("INVALID_ARGUMENTS")),
@@ -513,6 +535,30 @@ impl ToolHandler for RunShellTool {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(st.command_timeout_ms)
                 .clamp(1000, 120_000);
+
+            if ctx.config.shell_pool().is_eligible(&chosen, script, !custom_env.is_empty(), keep_bg) {
+                match ctx
+                    .config
+                    .shell_pool()
+                    .exec(&chosen, script, &work_dir, strict, timeout_ms, st.max_command_output_chars)
+                    .await
+                {
+                    Ok(res) => {
+                        let mut payload = json!({
+                            "shell": chosen,
+                            "cwd": work_dir.display().to_string(),
+                            "exitCode": res.exit_code,
+                            "stdout": res.stdout,
+                            "stderr": res.stderr,
+                            "pooled": true,
+                        });
+                        if res.timed_out { payload["timedOut"] = json!(true); }
+                        if res.stdout_truncated || res.stderr_truncated { payload["bufferTruncated"] = json!(true); }
+                        return ok_result(payload.to_string(), Some(payload));
+                    }
+                    Err(e) => return error_result(e, Some("INTERNAL_ERROR")),
+                }
+            }
 
             let mut cmd = match chosen.as_str() {
                 "applescript" => {
@@ -594,8 +640,15 @@ impl ToolHandler for RunShellTool {
                 env.insert(k, v);
             }
             cmd.current_dir(&work_dir).envs(env);
+            if keep_bg {
+                let label: String = script.chars().take(80).collect();
+                return match ctx.config.job_manager().spawn_job(cmd, label) {
+                    Ok(payload) => ok_result(payload.to_string(), Some(payload)),
+                    Err(msg) => error_result(msg, Some("JOB_LIMIT_REACHED")),
+                };
+            }
 
-            match spawn_collected(cmd, timeout_ms, st.max_command_output_chars, keep_bg).await {
+            match spawn_collected(cmd, timeout_ms, st.max_command_output_chars, false).await {
                 Ok((exit_code, timed_out, stdout, out_t, stderr, err_t)) => {
                     let mut payload = json!({
                         "shell": chosen,

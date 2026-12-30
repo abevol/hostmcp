@@ -4,7 +4,7 @@ use crate::tools::{ToolContext, ToolFuture, ToolHandler};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -37,7 +37,10 @@ async fn exec_diag(bin: &str, args: &[&str], cwd: &Path, timeout_ms: u64) -> Res
 }
 
 fn parse_tsc(stdout: &str) -> Vec<Value> {
-    let re = Regex::new(r"(?m)^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+([^:\s]+):\s+(.*)$").unwrap();
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?m)^(.+?)\((\d+),(\d+)\):\s+(error|warning)\s+([^:\s]+):\s+(.*)$").unwrap()
+    });
     re.captures_iter(stdout)
         .map(|c| {
             json!({
@@ -51,6 +54,85 @@ fn parse_tsc(stdout: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+fn parse_cargo(stdout: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v.get("reason").and_then(|r| r.as_str()) != Some("compiler-message") {
+            continue;
+        }
+        let Some(msg) = v.get("message") else { continue };
+        let level = msg.get("level").and_then(|l| l.as_str()).unwrap_or("warning");
+        if level != "error" && level != "warning" {
+            continue;
+        }
+        let span = msg.get("spans").and_then(|s| s.as_array()).and_then(|a| a.iter().find(|s| s.get("is_primary").and_then(|p| p.as_bool()) == Some(true)).or_else(|| a.first()));
+        let (file, line_no, col_no) = match span {
+            Some(sp) => (
+                sp.get("file_name").and_then(|x| x.as_str()).unwrap_or(""),
+                sp.get("line_start").and_then(|x| x.as_u64()).unwrap_or(1),
+                sp.get("column_start").and_then(|x| x.as_u64()).unwrap_or(1),
+            ),
+            None => ("", 1, 1),
+        };
+        let code = msg.get("code").and_then(|c| c.get("code")).and_then(|c| c.as_str()).unwrap_or("");
+        out.push(json!({
+            "file": file,
+            "line": line_no,
+            "column": col_no,
+            "severity": level,
+            "code": code,
+            "message": msg.get("message").and_then(|m| m.as_str()).unwrap_or(""),
+            "source": "cargo",
+        }));
+    }
+    out
+}
+
+fn parse_go_vet(stderr: &str) -> Vec<Value> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?m)^(.+?\.go):(\d+):(\d+):\s+(.*)$").unwrap());
+    re.captures_iter(stderr)
+        .map(|c| {
+            json!({
+                "file": &c[1],
+                "line": c[2].parse::<u64>().unwrap_or(1),
+                "column": c[3].parse::<u64>().unwrap_or(1),
+                "severity": "warning",
+                "code": "govet",
+                "message": &c[4],
+                "source": "go",
+            })
+        })
+        .collect()
+}
+
+fn parse_biome(stdout: &str) -> Result<Vec<Value>, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("Biome JSON parse failed: {e}"))?;
+    let mut out = Vec::new();
+    if let Some(arr) = val.get("diagnostics").and_then(|d| d.as_array()) {
+        for item in arr {
+            let sev = item.get("severity").and_then(|s| s.as_str()).unwrap_or("warning");
+            let loc = item.get("location");
+            let file = loc.and_then(|l| l.get("path")).and_then(|p| p.get("file")).and_then(|f| f.as_str()).unwrap_or("");
+            out.push(json!({
+                "file": file,
+                "line": 1,
+                "column": 1,
+                "severity": if sev == "error" || sev == "fatal" { "error" } else { "warning" },
+                "code": item.get("category").and_then(|c| c.as_str()).unwrap_or(""),
+                "message": item.get("description").or_else(|| item.get("message")).and_then(|m| m.as_str()).unwrap_or(""),
+                "source": "biome",
+            }));
+        }
+    }
+    Ok(out)
 }
 
 fn parse_eslint(stdout: &str) -> Result<Vec<Value>, String> {
@@ -108,7 +190,7 @@ impl ToolHandler for CodeDiagnosticsTool {
         json!({
             "name": "code_diagnostics",
             "title": "Code diagnostics",
-            "description": "Run project-local tsc, ESLint, and ruff diagnostics.",
+            "description": "Run local diagnostics concurrently (tsc, ESLint, ruff, cargo, go vet, Biome).",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -150,79 +232,135 @@ impl ToolHandler for CodeDiagnosticsTool {
             let mut total_findings = 0usize;
 
             let tsc_bin = project_path.join("node_modules").join("typescript").join("bin").join("tsc");
-            if project_path.join("package.json").exists() && tsc_bin.exists() {
+            let run_tsc = project_path.join("package.json").exists() && tsc_bin.exists();
+            let eslint_bin = project_path.join("node_modules").join("eslint").join("bin").join("eslint.js");
+            let run_eslint = eslint_bin.exists();
+            let run_ruff = project_path.join("ruff.toml").exists()
+                || project_path.join(".ruff.toml").exists()
+                || project_path.join("pyproject.toml").exists();
+            let run_cargo = project_path.join("Cargo.toml").exists();
+            let run_go = project_path.join("go.mod").exists();
+            let run_biome = project_path.join("biome.json").exists() || project_path.join("biome.jsonc").exists();
+
+            let tsc_fut = async {
+                if !run_tsc {
+                    return (json!({ "name": "tsc", "ran": false, "detail": "TypeScript not installed in this project." }), Vec::new());
+                }
                 let tsc_str = tsc_bin.display().to_string();
                 match exec_diag("node", &[&tsc_str, "--noEmit", "--pretty", "false"], &project_path, timeout_ms).await {
-                    Ok((_, _, _, true)) => checks.push(json!({ "name": "tsc", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") })),
+                    Ok((_, _, _, true)) => (json!({ "name": "tsc", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") }), Vec::new()),
                     Ok((code, stdout, stderr, false)) => {
                         let parsed = parse_tsc(&stdout);
                         if code != 0 && parsed.is_empty() && stdout.trim().is_empty() && !stderr.trim().is_empty() {
-                            checks.push(json!({ "name": "tsc", "ran": false, "detail": stderr.trim().chars().take(400).collect::<String>() }));
+                            (json!({ "name": "tsc", "ran": false, "detail": stderr.trim().chars().take(400).collect::<String>() }), Vec::new())
                         } else {
-                            total_findings += parsed.len();
-                            checks.push(json!({ "name": "tsc", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }));
-                            for item in parsed {
-                                if diagnostics.len() >= MAX_DIAGNOSTICS { break; }
-                                diagnostics.push(item);
-                            }
+                            (json!({ "name": "tsc", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }), parsed)
                         }
                     }
-                    Err(e) => checks.push(json!({ "name": "tsc", "ran": false, "detail": e })),
+                    Err(e) => (json!({ "name": "tsc", "ran": false, "detail": e }), Vec::new()),
                 }
-            } else {
-                checks.push(json!({ "name": "tsc", "ran": false, "detail": "TypeScript not installed in this project." }));
-            }
-
-            let eslint_bin = project_path.join("node_modules").join("eslint").join("bin").join("eslint.js");
-            if eslint_bin.exists() {
+            };
+            let eslint_fut = async {
+                if !run_eslint {
+                    return (json!({ "name": "eslint", "ran": false, "detail": "ESLint not installed in this project." }), Vec::new());
+                }
                 let es_str = eslint_bin.display().to_string();
                 match exec_diag("node", &[&es_str, "-f", "json", "."], &project_path, timeout_ms).await {
-                    Ok((_, _, _, true)) => checks.push(json!({ "name": "eslint", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") })),
+                    Ok((_, _, _, true)) => (json!({ "name": "eslint", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") }), Vec::new()),
                     Ok((code, stdout, stderr, false)) => match parse_eslint(&stdout) {
-                        Ok(parsed) => {
-                            total_findings += parsed.len();
-                            checks.push(json!({ "name": "eslint", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }));
-                            for item in parsed {
-                                if diagnostics.len() >= MAX_DIAGNOSTICS { break; }
-                                diagnostics.push(item);
-                            }
-                        }
+                        Ok(parsed) => (json!({ "name": "eslint", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }), parsed),
                         Err(e) => {
                             let detail = if stderr.trim().is_empty() { e } else { stderr.trim().chars().take(400).collect() };
-                            checks.push(json!({ "name": "eslint", "ran": false, "detail": detail }));
+                            (json!({ "name": "eslint", "ran": false, "detail": detail }), Vec::new())
                         }
                     },
-                    Err(e) => checks.push(json!({ "name": "eslint", "ran": false, "detail": e })),
+                    Err(e) => (json!({ "name": "eslint", "ran": false, "detail": e }), Vec::new()),
                 }
-            } else {
-                checks.push(json!({ "name": "eslint", "ran": false, "detail": "ESLint not installed in this project." }));
-            }
-
-            let has_ruff = project_path.join("ruff.toml").exists()
-                || project_path.join(".ruff.toml").exists()
-                || project_path.join("pyproject.toml").exists();
-            if has_ruff {
+            };
+            let ruff_fut = async {
+                if !run_ruff {
+                    return (json!({ "name": "ruff", "ran": false, "detail": "No ruff.toml or pyproject.toml found." }), Vec::new());
+                }
                 let py_bin = if cfg!(windows) { "python" } else { "python3" };
                 match exec_diag(py_bin, &["-m", "ruff", "check", "--output-format", "json", "."], &project_path, timeout_ms).await {
-                    Ok((_, _, _, true)) => checks.push(json!({ "name": "ruff", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") })),
+                    Ok((_, _, _, true)) => (json!({ "name": "ruff", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") }), Vec::new()),
                     Ok((code, stdout, stderr, false)) => match parse_ruff(&stdout) {
-                        Ok(parsed) => {
-                            total_findings += parsed.len();
-                            checks.push(json!({ "name": "ruff", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }));
-                            for item in parsed {
-                                if diagnostics.len() >= MAX_DIAGNOSTICS { break; }
-                                diagnostics.push(item);
-                            }
-                        }
+                        Ok(parsed) => (json!({ "name": "ruff", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }), parsed),
                         Err(e) => {
                             let detail = if stderr.trim().is_empty() { e } else { stderr.trim().chars().take(400).collect() };
-                            checks.push(json!({ "name": "ruff", "ran": false, "detail": detail }));
+                            (json!({ "name": "ruff", "ran": false, "detail": detail }), Vec::new())
                         }
                     },
-                    Err(e) => checks.push(json!({ "name": "ruff", "ran": false, "detail": e })),
+                    Err(e) => (json!({ "name": "ruff", "ran": false, "detail": e }), Vec::new()),
                 }
-            } else {
-                checks.push(json!({ "name": "ruff", "ran": false, "detail": "No ruff.toml or pyproject.toml found." }));
+            };
+            let cargo_fut = async {
+                if !run_cargo {
+                    return None;
+                }
+                Some(match exec_diag("cargo", &["check", "--message-format=json", "--quiet"], &project_path, timeout_ms).await {
+                    Ok((_, _, _, true)) => (json!({ "name": "cargo", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") }), Vec::new()),
+                    Ok((code, stdout, stderr, false)) => {
+                        let parsed = parse_cargo(&stdout);
+                        if code != 0 && parsed.is_empty() && stdout.trim().is_empty() && !stderr.trim().is_empty() {
+                            (json!({ "name": "cargo", "ran": false, "detail": stderr.trim().chars().take(400).collect::<String>() }), Vec::new())
+                        } else {
+                            (json!({ "name": "cargo", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }), parsed)
+                        }
+                    }
+                    Err(e) => (json!({ "name": "cargo", "ran": false, "detail": e }), Vec::new()),
+                })
+            };
+            let go_fut = async {
+                if !run_go {
+                    return None;
+                }
+                Some(match exec_diag("go", &["vet", "./..."], &project_path, timeout_ms).await {
+                    Ok((_, _, _, true)) => (json!({ "name": "go", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") }), Vec::new()),
+                    Ok((code, _stdout, stderr, false)) => {
+                        let parsed = parse_go_vet(&stderr);
+                        (json!({ "name": "go", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }), parsed)
+                    }
+                    Err(e) => (json!({ "name": "go", "ran": false, "detail": e }), Vec::new()),
+                })
+            };
+            let biome_fut = async {
+                if !run_biome {
+                    return None;
+                }
+                let local_biome = project_path.join("node_modules").join("@biomejs").join("biome").join("bin").join("biome");
+                let res = if local_biome.exists() {
+                    let b = local_biome.display().to_string();
+                    exec_diag("node", &[&b, "check", "--reporter=json", "."], &project_path, timeout_ms).await
+                } else {
+                    exec_diag("biome", &["check", "--reporter=json", "."], &project_path, timeout_ms).await
+                };
+                Some(match res {
+                    Ok((_, _, _, true)) => (json!({ "name": "biome", "ran": false, "detail": format!("Timed out after {timeout_ms}ms") }), Vec::new()),
+                    Ok((code, stdout, stderr, false)) => match parse_biome(&stdout) {
+                        Ok(parsed) => (json!({ "name": "biome", "ran": true, "detail": format!("{} finding(s), exit code {code}", parsed.len()) }), parsed),
+                        Err(e) => {
+                            let detail = if stderr.trim().is_empty() { e } else { stderr.trim().chars().take(400).collect() };
+                            (json!({ "name": "biome", "ran": false, "detail": detail }), Vec::new())
+                        }
+                    },
+                    Err(e) => (json!({ "name": "biome", "ran": false, "detail": e }), Vec::new()),
+                })
+            };
+
+            let (tsc_res, es_res, ruff_res, cargo_res, go_res, biome_res) =
+                tokio::join!(tsc_fut, eslint_fut, ruff_fut, cargo_fut, go_fut, biome_fut);
+            let mut pairs = vec![tsc_res, es_res, ruff_res];
+            if let Some(p) = cargo_res { pairs.push(p); }
+            if let Some(p) = go_res { pairs.push(p); }
+            if let Some(p) = biome_res { pairs.push(p); }
+            for (chk, parsed) in pairs {
+                total_findings += parsed.len();
+                checks.push(chk);
+                for item in parsed {
+                    if diagnostics.len() >= MAX_DIAGNOSTICS { break; }
+                    diagnostics.push(item);
+                }
             }
 
             let omitted = total_findings.saturating_sub(diagnostics.len());
@@ -241,4 +379,34 @@ impl ToolHandler for CodeDiagnosticsTool {
 
 pub fn build_diagnostics_tools() -> Vec<Arc<dyn ToolHandler>> {
     vec![Arc::new(CodeDiagnosticsTool)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_tsc_cargo_go_and_biome() {
+        let tsc = parse_tsc("src/a.ts(3,5): error TS2322: Type mismatch");
+        assert_eq!(tsc.len(), 1);
+        assert_eq!(tsc[0]["source"], "tsc");
+        assert_eq!(tsc[0]["code"], "TS2322");
+
+        let cargo_line = r#"{"reason":"compiler-message","message":{"level":"error","message":"cannot find x","code":{"code":"E0425"},"spans":[{"file_name":"src/lib.rs","line_start":12,"column_start":4,"is_primary":true}]}}"#;
+        let cargo = parse_cargo(cargo_line);
+        assert_eq!(cargo.len(), 1);
+        assert_eq!(cargo[0]["source"], "cargo");
+        assert_eq!(cargo[0]["code"], "E0425");
+        assert_eq!(cargo[0]["line"], 12);
+
+        let go = parse_go_vet("main.go:8:2: unreachable code");
+        assert_eq!(go.len(), 1);
+        assert_eq!(go[0]["source"], "go");
+        assert_eq!(go[0]["line"], 8);
+
+        let biome = parse_biome(r#"{"diagnostics":[{"severity":"error","category":"lint/style","description":"bad","location":{"path":{"file":"a.js"}}}]}"#).unwrap();
+        assert_eq!(biome.len(), 1);
+        assert_eq!(biome[0]["source"], "biome");
+        assert_eq!(biome[0]["file"], "a.js");
+    }
 }

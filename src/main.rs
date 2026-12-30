@@ -1,6 +1,8 @@
 use clap::Parser;
-use hostmcp::cli::daemon::{config_for, manage_command, query_running_state, start_instance};
-use hostmcp::cli::menu::{run_menu, MenuOutcome};
+use hostmcp::cli::completions;
+use hostmcp::cli::daemon::{config_for, manage_command_sync, manage_command_sync_json, query_running_state_sync, start_instance};
+use hostmcp::cli::menu::{run_menu_with_status, MenuOutcome};
+use hostmcp::cli::ops;
 use hostmcp::cli::service::manage_service;
 use hostmcp::cli::{parse_cli, Cli, NormalizedOpts, ParsedCommand};
 use hostmcp::core::audit::AuditLogger;
@@ -16,8 +18,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-#[tokio::main]
-async fn main() {
+fn build_runtime(worker_threads: usize) -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to initialize async runtime: {e}"))
+}
+
+fn main() {
     let cli = Cli::parse();
     let parsed = match parse_cli(cli) {
         Ok(p) => p,
@@ -27,18 +36,64 @@ async fn main() {
         }
     };
 
-    if let Err(err) = dispatch(parsed).await {
+    if let Err(err) = dispatch(parsed) {
         eprintln!("{err}");
         std::process::exit(1);
     }
 }
 
-async fn dispatch(cmd: ParsedCommand) -> Result<(), String> {
+fn dispatch(cmd: ParsedCommand) -> Result<(), String> {
     match cmd {
-        ParsedCommand::Stdio { opts } => run_stdio_mode(opts).await,
-        ParsedCommand::Status { profile, lang } => manage_command("status", &profile, lang).await,
-        ParsedCommand::Url { profile, lang } => manage_command("url", &profile, lang).await,
-        ParsedCommand::Stop { profile, lang } => manage_command("stop", &profile, lang).await,
+        ParsedCommand::Stdio { opts } => {
+            let rt = build_runtime(2)?;
+            rt.block_on(run_stdio_mode(opts))
+        }
+        ParsedCommand::Status { profile, lang, json } => manage_command_sync_json("status", &profile, lang, json),
+        ParsedCommand::Url { profile, lang, json } => manage_command_sync_json("url", &profile, lang, json),
+        ParsedCommand::Stop { profile, lang, json } => manage_command_sync_json("stop", &profile, lang, json),
+        ParsedCommand::Ps { lang, json } => ops::cmd_ps(json, lang),
+        ParsedCommand::Doctor { lang, json } => ops::cmd_doctor(json, lang),
+        ParsedCommand::Connect { target, apply, stdio, name, profile, lang, json } => {
+            ops::cmd_connect(target.as_deref(), apply, stdio, &name, &profile, json, lang)
+        }
+        ParsedCommand::Logs { lines, follow, profile, lang } => ops::cmd_logs(&profile, lines, follow, lang),
+        ParsedCommand::Audit { lines, follow, profile, lang, json } => ops::cmd_audit(&profile, lines, follow, json, lang),
+        ParsedCommand::Reload { profile, lang, json } => ops::cmd_reload(&profile, json, lang),
+        ParsedCommand::Restart { profile, lang, lang_raw } => {
+            let _ = manage_command_sync("stop", &profile, lang);
+            let opts = NormalizedOpts {
+                lang,
+                lang_raw: lang_raw.clone(),
+                profile,
+                mode: None,
+                root: None,
+                port: None,
+                tunnel: None,
+                daemon: None,
+                resume: true,
+                cf_token: None,
+                cf_hostname: None,
+                frp_server: None,
+                frp_port: None,
+                frp_token: None,
+                frp_domain: None,
+                ts_authkey: None,
+                ts_hostname: None,
+            };
+            let cfg = config_for(&opts)?;
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let rt = build_runtime(workers)?;
+            rt.block_on(start_instance(cfg, lang, &lang_raw))
+        }
+        ParsedCommand::RotateKey { profile, lang, json } => ops::cmd_rotate_key(&profile, json, lang),
+        ParsedCommand::Completions { shell } => {
+            print!("{}", completions::generate(&shell)?);
+            Ok(())
+        }
+        ParsedCommand::Ui { no_open, profile, lang } => ops::cmd_ui(&profile, no_open, lang),
         ParsedCommand::ServiceInstall { profile, lang } => {
             manage_service(true, &profile, lang)?;
             println!("{}", lang.t("Done", "已完成", "完了"));
@@ -52,18 +107,26 @@ async fn dispatch(cmd: ParsedCommand) -> Result<(), String> {
         ParsedCommand::Start { opts, interactive } => {
             let mut cfg = config_for(&opts)?;
             if interactive && std::env::var("HOSTMCP_DAEMON_HANDSHAKE").is_err() {
-                let is_running = query_running_state(&opts.profile).await.is_some();
+                let running = query_running_state_sync(&opts.profile);
+                let is_running = running.is_some();
+                let banner = running.as_ref().map(|r| format!("Running PID {} · {}", r.pid, r.url));
+                let saved_exists = resolve_profile_home(&opts.profile).join("cli.json").is_file();
                 let stdin = std::io::stdin();
                 let stdout = std::io::stdout();
                 let mut reader = stdin.lock();
                 let mut writer = stdout.lock();
-                match run_menu(cfg, opts.lang, is_running, &mut reader, &mut writer) {
+                match run_menu_with_status(cfg, opts.lang, is_running, banner.as_deref(), saved_exists, &mut reader, &mut writer) {
                     MenuOutcome::Start(next) => cfg = next,
-                    MenuOutcome::Stop => return manage_command("stop", &opts.profile, opts.lang).await,
+                    MenuOutcome::Stop => return manage_command_sync("stop", &opts.profile, opts.lang),
                     MenuOutcome::Cancel => return Ok(()),
                 }
             }
-            start_instance(cfg, opts.lang, &opts.lang_raw).await
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let rt = build_runtime(workers)?;
+            rt.block_on(start_instance(cfg, opts.lang, &opts.lang_raw))
         }
     }
 }
@@ -75,10 +138,11 @@ async fn run_stdio_mode(opts: NormalizedOpts) -> Result<(), String> {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).display().to_string());
     let root_path = PathBuf::from(&root);
     if !root_path.is_absolute() || !root_path.is_dir() {
-        return Err(opts
-            .lang
-            .t("Invalid configuration", "配置无效", "設定が無効です")
-            .to_string());
+        return Err(format!(
+            "{}\nCause: root \"{}\" must be an existing absolute directory.\nNext: run `hostmcp stdio -r <existing-dir>`.",
+            opts.lang.t("Invalid configuration", "配置无效", "設定が無効です"),
+            root
+        ));
     }
     let profile_home = resolve_profile_home(&opts.profile);
     let stdio_dir = profile_home.join("stdio");

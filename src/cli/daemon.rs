@@ -4,11 +4,11 @@ use crate::core::auth::AuthService;
 use crate::core::config::{resolve_profile_home, ConfigOptions, RuntimeConfig};
 use crate::core::coord::{
     is_pid_alive, pick_available_port, register_active_instance, resolve_coord_dir, terminate_pid,
-    unregister_active_instance, ActiveInstanceRecord,
+    unregister_active_instance, wait_pid_exit, ActiveInstanceRecord,
 };
 use crate::core::logging::{
     append_bounded_log, bound_existing_log, ensure_private_dir, read_json_file, write_json_atomic,
-    LOG_LIMIT_BYTES,
+    write_json_atomic_opts, LOG_LIMIT_BYTES,
 };
 use crate::core::port_proxy::PortProxy;
 use crate::core::types::{AccessMode, CliLang, ConnectionMode, PidRecord, ProfileSlug, SavedCliConfig, TunnelProvider};
@@ -94,27 +94,102 @@ pub fn config_for(opts: &NormalizedOpts) -> Result<SavedCliConfig, String> {
     })
 }
 
-pub async fn query_running_state(profile: &ProfileSlug) -> Option<PidRecord> {
+pub fn local_admin_request(
+    port: u16,
+    method: &str,
+    path: &str,
+    secret_key: &str,
+    body: Option<&[u8]>,
+    timeout_ms: u64,
+) -> Option<(u16, Vec<u8>)> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_millis(timeout_ms.max(50));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_nodelay(true);
+
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nx-secret-key: {secret_key}\r\n"
+    );
+    if !payload.is_empty() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    } else if method == "POST" {
+        req.push_str("Content-Length: 0\r\n");
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    if !payload.is_empty() {
+        stream.write_all(payload).ok()?;
+    }
+    stream.flush().ok()?;
+
+    let mut raw = Vec::with_capacity(512);
+    stream.read_to_end(&mut raw).ok()?;
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..hdr_end]).ok()?;
+    let mut lines = head.lines();
+    let status_line = lines.next()?;
+    let status: u16 = status_line.split_whitespace().nth(1)?.parse().ok()?;
+    let is_chunked = lines.any(|l| {
+        let low = l.to_ascii_lowercase();
+        low.starts_with("transfer-encoding:") && low.contains("chunked")
+    });
+    let raw_body = &raw[hdr_end + 4..];
+    let decoded = if is_chunked {
+        decode_http_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Some((status, decoded))
+}
+
+fn decode_http_chunked(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rel_end = input[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&input[pos..pos + rel_end]).ok()?.trim();
+        let size_hex = size_str.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        pos += rel_end + 2;
+        if size == 0 {
+            break;
+        }
+        if pos + size > input.len() {
+            return None;
+        }
+        out.extend_from_slice(&input[pos..pos + size]);
+        pos += size;
+        if input.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        }
+    }
+    Some(out)
+}
+
+pub fn query_running_state_sync(profile: &ProfileSlug) -> Option<PidRecord> {
     let base_dir = resolve_profile_home(profile);
     let rec = read_json_file::<PidRecord>(&base_dir.join("cli.pid.json")).ok().flatten()?;
     if !is_pid_alive(rec.pid) {
         return None;
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(1500))
-        .build()
-        .ok()?;
-    let resp = client
-        .get(format!("http://127.0.0.1:{}/__local_admin/state", rec.port))
-        .header("x-secret-key", &rec.key)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
+    let (status, body_bytes) = match local_admin_request(rec.port, "GET", "/__local_admin/ping", &rec.key, None, 1500) {
+        Some((404, _)) => local_admin_request(rec.port, "GET", "/__local_admin/state", &rec.key, None, 1500)?,
+        Some(pair) => pair,
+        None => return None,
+    };
+    if !(200..300).contains(&status) {
         return None;
     }
-    let body: serde_json::Value = resp.json().await.ok()?;
+    let body: serde_json::Value = serde_json::from_slice(&body_bytes).ok()?;
     if body.get("pid").and_then(|v| v.as_u64()) == Some(rec.pid as u64) {
         Some(rec)
     } else {
@@ -122,76 +197,102 @@ pub async fn query_running_state(profile: &ProfileSlug) -> Option<PidRecord> {
     }
 }
 
-pub async fn manage_command(cmd: &str, profile: &ProfileSlug, lang: CliLang) -> Result<(), String> {
-    let active = query_running_state(profile).await;
+pub async fn query_running_state(profile: &ProfileSlug) -> Option<PidRecord> {
+    let p = profile.clone();
+    tokio::task::spawn_blocking(move || query_running_state_sync(&p))
+        .await
+        .ok()
+        .flatten()
+}
+
+pub fn manage_command_sync(cmd: &str, profile: &ProfileSlug, lang: CliLang) -> Result<(), String> {
+    manage_command_sync_json(cmd, profile, lang, false)
+}
+
+pub fn manage_command_sync_json(cmd: &str, profile: &ProfileSlug, lang: CliLang, json_out: bool) -> Result<(), String> {
+    let active = query_running_state_sync(profile);
     let Some(inst) = active else {
         if cmd == "url" {
-            return Err(lang
-                .t("No running instance", "没有运行中的实例", "稼働中のインスタンスがありません")
-                .to_string());
+            return Err(format!(
+                "{}\nCause: no active daemon responded for profile \"{}\".\nNext: run `hostmcp start --local-only --daemon` or check `hostmcp ps`.",
+                lang.t("No running instance", "没有运行中的实例", "稼働中のインスタンスがありません"),
+                if profile.is_empty() { "default" } else { profile.as_str() }
+            ));
         }
-        println!("{}", lang.t("Stopped", "已停止", "停止済み"));
+        if json_out {
+            println!("{}", serde_json::json!({ "ok": true, "running": false, "state": "stopped" }));
+        } else {
+            println!("{}", lang.t("Stopped", "已停止", "停止済み"));
+        }
         return Ok(());
     };
 
     match cmd {
         "stop" => {
-            if let Ok(client) = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_millis(1500))
-                .build()
-            {
-                let _ = client
-                    .post(format!("http://127.0.0.1:{}/__local_admin/shutdown", inst.port))
-                    .header("x-secret-key", &inst.key)
-                    .send()
-                    .await;
-            }
-            for _ in 0..60 {
-                if !is_pid_alive(inst.pid) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if is_pid_alive(inst.pid) {
+            let _ = local_admin_request(inst.port, "POST", "/__local_admin/shutdown", &inst.key, None, 1500);
+            if !wait_pid_exit(inst.pid, Duration::from_secs(3)) {
                 #[cfg(unix)]
                 {
                     let _ = terminate_pid(inst.pid, false);
-                    for _ in 0..40 {
-                        if !is_pid_alive(inst.pid) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                    let _ = wait_pid_exit(inst.pid, Duration::from_secs(2));
                 }
                 if is_pid_alive(inst.pid) {
                     let _ = terminate_pid(inst.pid, true);
-                    for _ in 0..60 {
-                        if !is_pid_alive(inst.pid) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                    let _ = wait_pid_exit(inst.pid, Duration::from_secs(3));
                 }
             }
             if is_pid_alive(inst.pid) {
-                return Err(lang
-                    .t("Stop timed out", "停止超时", "停止がタイムアウトしました")
-                    .to_string());
+                return Err(format!(
+                    "{}\nCause: PID {} did not exit after shutdown signal.\nNext: inspect `hostmcp logs` and stop PID {} manually if needed.",
+                    lang.t("Stop timed out", "停止超时", "停止がタイムアウトしました"),
+                    inst.pid,
+                    inst.pid
+                ));
             }
             let pid_file = resolve_profile_home(profile).join("cli.pid.json");
             let _ = fs::remove_file(pid_file);
-            println!("{}", lang.t("Stopped", "已停止", "停止しました"));
+            if json_out {
+                println!("{}", serde_json::json!({ "ok": true, "stopped": true, "pid": inst.pid }));
+            } else {
+                println!("{}", lang.t("Stopped", "已停止", "停止しました"));
+            }
         }
-        "url" => println!("{}", inst.url),
-        _ => println!(
-            "{} PID {} {}",
-            lang.t("Running", "运行中", "稼働中"),
-            inst.pid,
-            inst.url
-        ),
+        "url" => {
+            if json_out {
+                println!("{}", serde_json::json!({ "ok": true, "url": inst.url, "pid": inst.pid, "port": inst.port }));
+            } else {
+                println!("{}", inst.url);
+            }
+        }
+        _ => {
+            if json_out {
+                println!("{}", serde_json::json!({
+                    "ok": true,
+                    "running": true,
+                    "pid": inst.pid,
+                    "port": inst.port,
+                    "url": inst.url,
+                    "provider": inst.provider,
+                }));
+            } else {
+                println!(
+                    "{} PID {} {}",
+                    lang.t("Running", "运行中", "稼働中"),
+                    inst.pid,
+                    inst.url
+                );
+            }
+        }
     }
     Ok(())
+}
+
+pub async fn manage_command(cmd: &str, profile: &ProfileSlug, lang: CliLang) -> Result<(), String> {
+    let c = cmd.to_string();
+    let p = profile.clone();
+    tokio::task::spawn_blocking(move || manage_command_sync(&c, &p, lang))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 fn validate_config(cfg: &SavedCliConfig, lang: CliLang) -> Result<Vec<PathBuf>, String> {
@@ -200,9 +301,12 @@ fn validate_config(cfg: &SavedCliConfig, lang: CliLang) -> Result<Vec<PathBuf>, 
         || roots.is_empty()
         || roots.iter().any(|r| !r.is_absolute() || !r.is_dir())
     {
-        return Err(lang
-            .t("Invalid configuration", "配置无效", "設定が無効です")
-            .to_string());
+        return Err(format!(
+            "{}\nCause: port ({}) must be 1-65535 and every root in \"{}\" must be an existing absolute directory.\nNext: pass `-r <existing-dir> -p <port>` or run `hostmcp doctor`.",
+            lang.t("Invalid configuration", "配置无效", "設定が無効です"),
+            cfg.port,
+            cfg.root
+        ));
     }
     Ok(roots)
 }
@@ -230,9 +334,11 @@ pub async fn start_instance(cfg: SavedCliConfig, lang: CliLang, lang_raw: &str) 
     ensure_private_dir(&profile_home).map_err(|e| e.to_string())?;
 
     if query_running_state(&profile).await.is_some() {
-        return Err(lang
-            .t("Already running", "已有实例运行中", "すでにインスタンスが稼働中です")
-            .to_string());
+        return Err(format!(
+            "{}\nCause: profile \"{}\" already has an active daemon.\nNext: run `hostmcp status`, `hostmcp restart`, or `hostmcp stop` first.",
+            lang.t("Already running", "已有实例运行中", "すでにインスタンスが稼働中です"),
+            if profile.is_empty() { "default" } else { profile.as_str() }
+        ));
     }
 
     let handshake_env = parse_handshake_env();
@@ -254,15 +360,19 @@ pub async fn start_instance(cfg: SavedCliConfig, lang: CliLang, lang_raw: &str) 
         .open(&lock_path)
         .map_err(|e| e.to_string())?;
     if lock_file.try_lock().is_err() {
-        return Err(lang
-            .t("Already running", "已有实例运行中", "すでにインスタンスが稼働中です")
-            .to_string());
+        return Err(format!(
+            "{}\nCause: startup lock \"{}\" is held by another HostMCP process.\nNext: run `hostmcp ps` or wait for startup to finish.",
+            lang.t("Already running", "已有实例运行中", "すでにインスタンスが稼働中です"),
+            lock_path.display()
+        ));
     }
 
     if query_running_state(&profile).await.is_some() {
-        return Err(lang
-            .t("Already running", "已有实例运行中", "すでにインスタンスが稼働中です")
-            .to_string());
+        return Err(format!(
+            "{}\nCause: profile \"{}\" already has an active daemon.\nNext: run `hostmcp status`, `hostmcp restart`, or `hostmcp stop` first.",
+            lang.t("Already running", "已有实例运行中", "すでにインスタンスが稼働中です"),
+            if profile.is_empty() { "default" } else { profile.as_str() }
+        ));
     }
 
     let mut hs_stream = None;
@@ -529,8 +639,11 @@ async fn run_server(
         if !local {
             saved.secret_key = Some(secret_key.clone());
         }
-        let _ = write_json_atomic(&profile_home.join("cli.json"), &saved);
-        let _ = write_json_atomic(
+        let changed = saved.port != cfg.port || saved.secret_key != cfg.secret_key;
+        if !is_daemon || changed {
+            let _ = write_json_atomic(&profile_home.join("cli.json"), &saved);
+        }
+        let _ = write_json_atomic_opts(
             &pid_file,
             &PidRecord {
                 pid: std::process::id(),
@@ -539,6 +652,7 @@ async fn run_server(
                 url: url.clone(),
                 provider: provider.to_string(),
             },
+            false,
         );
         let _ = register_active_instance(
             &coord_dir,

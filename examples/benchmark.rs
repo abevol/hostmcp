@@ -37,6 +37,9 @@ struct Args {
 
     #[arg(long)]
     quick: bool,
+
+    #[arg(long)]
+    hostmcp_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -310,7 +313,7 @@ impl BenchWorkspace {
                 for _ in 0..40 {
                     let mut content = String::with_capacity(4000);
                     content.push_str(&format!("// Deterministic benchmark module {idx:04}\n"));
-                    if idx % 50 == 0 {
+                    if idx.is_multiple_of(50) {
                         content.push_str(&format!(
                             "export async function handler_{:03}(input: string): Promise<string> {{\n",
                             idx / 50 * 4 % 100
@@ -321,7 +324,7 @@ impl BenchWorkspace {
                         ));
                     }
                     content.push_str("  const prefix = 'bench-data-block';\n");
-                    if idx % 40 == 0 {
+                    if idx.is_multiple_of(40) {
                         content.push_str("  const marker = 'HOSTMCP_BENCH_NEEDLE_42';\n");
                     } else {
                         content.push_str("  const marker = 'HOSTMCP_BENCH_NORMAL';\n");
@@ -442,10 +445,10 @@ impl BenchWorkspace {
     }
 
     fn track_pid(&self, pid: u32) {
-        if let Ok(mut guard) = self.tracked_pids.lock() {
-            if !guard.contains(&pid) {
-                guard.push(pid);
-            }
+        if let Ok(mut guard) = self.tracked_pids.lock()
+            && !guard.contains(&pid)
+        {
+            guard.push(pid);
         }
     }
 
@@ -889,10 +892,10 @@ impl ManagedStdio {
 }
 
 fn record_first_err(slot: &Arc<Mutex<Option<String>>>, msg: String) {
-    if let Ok(mut guard) = slot.lock() {
-        if guard.is_none() {
-            *guard = Some(msg);
-        }
+    if let Ok(mut guard) = slot.lock()
+        && guard.is_none()
+    {
+        *guard = Some(msg);
     }
 }
 
@@ -1001,7 +1004,7 @@ fn scale(n: usize, quick: bool, min_val: usize) -> usize {
 
 fn scale_even(n: usize, quick: bool, min_val: usize) -> usize {
     let v = scale(n, quick, min_val);
-    if v % 2 == 0 { v } else { v + 1 }
+    if v.is_multiple_of(2) { v } else { v + 1 }
 }
 
 fn build_http_client(enable_gzip: bool) -> Result<reqwest::Client> {
@@ -1121,6 +1124,7 @@ async fn run_http_get_bench(
     compute_stats(&mut all, errs, t_all.elapsed(), take_first_err(&first_err))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_http_mcp_bench<F>(
     client: &reqwest::Client,
     url: &str,
@@ -2730,9 +2734,313 @@ fn render_markdown(r: &BenchmarkReport) -> String {
     s
 }
 
+fn resolve_hostmcp_bin(args: &Args) -> Result<PathBuf> {
+    if let Some(p) = &args.hostmcp_bin {
+        return Ok(p.clone());
+    }
+    let exe = std::env::current_exe()?;
+    let exe_name = if cfg!(windows) { "hostmcp.exe" } else { "hostmcp" };
+    let sibling = exe
+        .parent()
+        .and_then(|p| p.parent())
+        .map(|p| p.join(exe_name))
+        .ok_or_else(|| anyhow!("cannot resolve hostmcp binary relative to {}", exe.display()))?;
+    if !sibling.exists() {
+        bail!("hostmcp binary not found at {}", sibling.display());
+    }
+    Ok(sibling)
+}
+
+fn sample_thread_count(pid: u32) -> usize {
+    #[cfg(windows)]
+    {
+        let script = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).Threads.Count");
+        Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        0
+    }
+}
+
+async fn run_hostmcp_only(args: &Args) -> Result<()> {
+    let hostmcp_bin = resolve_hostmcp_bin(args)?;
+    let repo_root = std::env::current_dir()?;
+    let bins = Bins {
+        hostmcp_bin: hostmcp_bin.clone(),
+        node_bin: PathBuf::from("node"),
+        localmcp_entry: PathBuf::from("unused"),
+        localmcp_cmd: None,
+        repo_root: repo_root.clone(),
+    };
+    let hostmcp_version = cmd_stdout(&hostmcp_bin.display().to_string(), &["--version"]);
+    let hostmcp_bytes = fs::metadata(&hostmcp_bin)?.len();
+    let ws = BenchWorkspace::new()?;
+    let plain_client = build_http_client(false)?;
+    let gzip_client = build_http_client(true)?;
+    let quick = args.quick;
+    let lc_iters = scale(5, quick, 3);
+
+    // 1. CLI --version
+    let mut s_ver = Vec::with_capacity(lc_iters);
+    let t_ver = Instant::now();
+    for _ in 0..lc_iters {
+        let mut cmd = ws.base_cmd(&bins, TargetKind::HostMcp, true);
+        cmd.arg("--version");
+        let t0 = Instant::now();
+        let o = cmd.output()?;
+        if !o.status.success() {
+            bail!("--version failed: {}", o.status);
+        }
+        s_ver.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    let cli_version = compute_stats(&mut s_ver, 0, t_ver.elapsed(), None);
+
+    // 2. Daemon start / status / stop
+    let mut s_start = Vec::with_capacity(lc_iters);
+    let mut s_status = Vec::with_capacity(lc_iters);
+    let mut s_stop = Vec::with_capacity(lc_iters);
+    let t_lc = Instant::now();
+    for _ in 0..lc_iters {
+        let (d, start_ms) = ManagedDaemon::start(&ws, &bins, TargetKind::HostMcp, &ws.fixture_dir, false, true, "ho-lc")?;
+        let (_, status_ms) = d.status()?;
+        let stop_ms = d.stop()?;
+        s_start.push(start_ms);
+        s_status.push(status_ms);
+        s_stop.push(stop_ms);
+    }
+    let lc_elapsed = t_lc.elapsed();
+    let daemon_start = compute_stats(&mut s_start, 0, lc_elapsed, None);
+    let daemon_status = compute_stats(&mut s_status, 0, lc_elapsed, None);
+    let daemon_stop = compute_stats(&mut s_stop, 0, lc_elapsed, None);
+
+    // 3. Stdio idle + 8-way concurrent pipeline read_file
+    let mut stdio_proc = ManagedStdio::spawn(&ws, &bins, TargetKind::HostMcp, &ws.fixture_dir)?;
+    let init_req = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"bench","version":"1.0"}}});
+    let _ = stdio_proc.rpc(&init_req)?;
+    stdio_proc.send_notification(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
+    std::thread::sleep(Duration::from_millis(200));
+    let stdio_idle_mem = sample_memory(stdio_proc.pid)?;
+    let stdio_idle_threads = sample_thread_count(stdio_proc.pid);
+
+    let pipe_n = scale(8, quick, 8);
+    let t_pipe = Instant::now();
+    for i in 0..pipe_n {
+        let line = mcp_call_body(100 + i as u64, "read_file", json!({"path":"small_4kb.txt"}));
+        writeln!(stdio_proc.stdin, "{line}")?;
+    }
+    stdio_proc.stdin.flush()?;
+    let mut pipe_errs = 0usize;
+    let mut pipe_first_err = None;
+    for _ in 0..pipe_n {
+        let mut resp = String::new();
+        let n = stdio_proc.stdout.read_line(&mut resp)?;
+        if n == 0 {
+            pipe_errs += 1;
+            if pipe_first_err.is_none() { pipe_first_err = Some("unexpected EOF".into()); }
+            break;
+        }
+        let v: Value = serde_json::from_str(resp.trim())?;
+        if let Err(e) = check_mcp_json(&v, true) {
+            pipe_errs += 1;
+            if pipe_first_err.is_none() { pipe_first_err = Some(e.to_string()); }
+        }
+    }
+    let stdio_pipe_ms = t_pipe.elapsed().as_secs_f64() * 1000.0;
+    stdio_proc.close(&ws);
+
+    // 4. Read-only HTTP daemon: idle mem/threads, protocol, stress c64
+    let (hd, _) = ManagedDaemon::start(&ws, &bins, TargetKind::HostMcp, &ws.fixture_dir, false, true, "ho-proto")?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let http_idle_mem = sample_memory(hd.pid)?;
+    let http_idle_threads = sample_thread_count(hd.pid);
+
+    let list_body = serde_json::to_string(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))?;
+    let health_c64 = run_http_get_bench(&plain_client, &hd.health_url, scale(100, quick, 40), scale(4000, quick, 800), 64).await;
+    let (tools_list_plain_c16, list_val, list_plain_bytes) = run_http_mcp_bench(&plain_client, &hd.url, list_body.clone(), false, scale(50, quick, 20), scale(1600, quick, 320), 16, |_| Ok(())).await;
+    let (tools_list_gzip_c16, _, _) = run_http_mcp_bench(&gzip_client, &hd.url, list_body, false, scale(50, quick, 20), scale(1600, quick, 320), 16, |_| Ok(())).await;
+    let tools_count = list_val
+        .as_ref()
+        .and_then(|v| v.get("result"))
+        .and_then(|r| r.get("tools"))
+        .and_then(|t| t.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let (stress_c64, stress_c64_mem) = run_http_mixed_stress(&plain_client, &hd.url, hd.pid, scale(80, quick, 20), scale(1600, quick, 320), 64).await;
+    let _ = hd.stop();
+
+    // 5. Full-control HTTP daemon: file ops, cold vs warm search, run_shell, desktop computer
+    let (hdf, _) = ManagedDaemon::start(&ws, &bins, TargetKind::HostMcp, &ws.fixture_dir, true, true, "ho-tools")?;
+    let read_4k_body = mcp_call_body(10, "read_file", json!({"path":"small_4kb.txt"}));
+    let (read_4kb, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, read_4k_body, true, scale(20, quick, 5), scale(200, quick, 40), 1, |v| {
+        if v["result"]["content"][0]["text"].as_str().unwrap_or("").len() != 4096 {
+            bail!("read_file 4kb len mismatch");
+        }
+        Ok(())
+    }).await;
+    let read_512k_body = mcp_call_body(11, "read_file", json!({"path":"large_512kb.txt","maxBytes":600000}));
+    let (read_512kb, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, read_512k_body, true, scale(10, quick, 3), scale(80, quick, 20), 1, |_| Ok(())).await;
+    let read_lines_body = mcp_call_body(12, "read_file", json!({"path":"large_512kb.txt","startLine":5000,"endLine":5200,"withLineNumbers":true}));
+    let (read_line_range, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, read_lines_body, true, scale(10, quick, 3), scale(120, quick, 30), 1, |_| Ok(())).await;
+    let batch_body = mcp_call_body(13, "read_file", json!({"paths": ws.batch_paths}));
+    let (read_batch_20, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, batch_body, true, scale(10, quick, 3), scale(60, quick, 15), 1, |v| {
+        let arr = v["result"]["structuredContent"]["results"].as_array().ok_or_else(|| anyhow!("missing batch results"))?;
+        if arr.len() != 20 || arr.iter().any(|x| x["ok"].as_bool() != Some(true)) {
+            bail!("batch 20 failed");
+        }
+        Ok(())
+    }).await;
+    let list_tree_body = mcp_call_body(14, "list_directory", json!({"path":"tree","depth":3,"limit":1000}));
+    let (list_tree_d3, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, list_tree_body, true, scale(3, quick, 1), scale(15, quick, 5), 1, |_| Ok(())).await;
+    let edit_a_to_b = mcp_call_body(15, "edit_file", json!({"path":"mutable/edit_target.txt","old_string": ws.edit_target_a, "new_string": ws.edit_target_b}));
+    let edit_b_to_a = mcp_call_body(16, "edit_file", json!({"path":"mutable/edit_target.txt","old_string": ws.edit_target_b, "new_string": ws.edit_target_a}));
+    let edit_replace = run_http_toggle_bench(&plain_client, &hdf.url, &edit_a_to_b, &edit_b_to_a, scale_even(12, quick, 4), scale(120, quick, 20)).await;
+
+    // Search cold (first request on fresh tree) vs warm (subsequent requests)
+    let search_fn_body = mcp_call_body(20, "search_files", json!({"path":"tree","pattern":"*module_04*.ts","fileType":"file","maxResults":50}));
+    let t_sc = Instant::now();
+    let sc_res = post_mcp(&plain_client, &hdf.url, &search_fn_body, true).await?;
+    let search_fn_cold_ms = t_sc.elapsed().as_secs_f64() * 1000.0;
+    let sc_meta = extract_search_meta(&sc_res.0, TargetKind::HostMcp);
+    if sc_meta.count == 0 { bail!("search_fn cold returned 0 hits"); }
+    let (search_fn_warm, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, search_fn_body, true, scale(3, quick, 1), scale(20, quick, 6), 1, |v| {
+        if extract_search_meta(v, TargetKind::HostMcp).count == 0 { bail!("search_fn warm 0 hits"); }
+        Ok(())
+    }).await;
+
+    let search_lit_body = mcp_call_body(21, "search_files", json!({"path":"tree","content":"HOSTMCP_BENCH_NEEDLE_42","extensions":["ts"],"maxResults":50}));
+    let t_lc_s = Instant::now();
+    let sl_res = post_mcp(&plain_client, &hdf.url, &search_lit_body, true).await?;
+    let search_lit_cold_ms = t_lc_s.elapsed().as_secs_f64() * 1000.0;
+    let sl_meta = extract_search_meta(&sl_res.0, TargetKind::HostMcp);
+    if sl_meta.count == 0 { bail!("search_lit cold returned 0 hits"); }
+    let (search_lit_warm, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, search_lit_body, true, scale(3, quick, 1), scale(15, quick, 5), 1, |v| {
+        if extract_search_meta(v, TargetKind::HostMcp).count == 0 { bail!("search_lit warm 0 hits"); }
+        Ok(())
+    }).await;
+
+    let search_re_body = mcp_call_body(22, "search_files", json!({"path":"tree","content":"export async function handler_0[0-9]{2}\\(","isRegex":true,"extensions":["ts"],"maxResults":50}));
+    let (search_re_warm, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, search_re_body, true, scale(2, quick, 1), scale(10, quick, 5), 1, |v| {
+        if extract_search_meta(v, TargetKind::HostMcp).count == 0 { bail!("search_re warm 0 hits"); }
+        Ok(())
+    }).await;
+
+    // Repeated run_shell (10x lightweight echo)
+    let shell_cmd = if cfg!(windows) { "Write-Output ok" } else { "echo ok" };
+    let shell_body = mcp_call_body(25, "run_shell", json!({"command": shell_cmd}));
+    let (run_shell_10x, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, shell_body, true, 1, scale(10, quick, 5), 1, |_| Ok(())).await;
+
+    // Desktop computer benchmarks (Windows interactive session only)
+    let mut computer_report = json!({ "available": false });
+    if cfg!(windows) {
+        let cur_body = mcp_call_body(30, "computer", json!({"action":"cursor"}));
+        let win_body = mcp_call_body(31, "computer", json!({"action":"windows"}));
+        let shot_body = mcp_call_body(32, "computer", json!({"action":"screenshot"}));
+        let (cur_stats, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, cur_body, true, scale(2, quick, 1), scale(10, quick, 3), 1, |_| Ok(())).await;
+        let (win_stats, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, win_body, true, scale(1, quick, 0), scale(5, quick, 3), 1, |_| Ok(())).await;
+        let (shot_stats, _, _) = run_http_mcp_bench(&plain_client, &hdf.url, shot_body, true, 0, scale(3, quick, 2), 1, |v| {
+            let content = v["result"]["content"].as_array().ok_or_else(|| anyhow!("missing screenshot content"))?;
+            let has_img = content.iter().any(|c| c["type"] == "image" && c["mimeType"] == "image/png" && !c["data"].as_str().unwrap_or("").is_empty());
+            if !has_img { bail!("screenshot missing png image"); }
+            Ok(())
+        }).await;
+        computer_report = json!({
+            "available": true,
+            "cursor": cur_stats,
+            "windows": win_stats,
+            "screenshot": shot_stats,
+        });
+    }
+
+    let _ = hdf.stop();
+
+    let report = json!({
+        "generated_at": Utc::now().to_rfc3339(),
+        "quick_mode": quick,
+        "hostmcp_bin": hostmcp_bin.display().to_string(),
+        "hostmcp_version": hostmcp_version,
+        "hostmcp_bytes": hostmcp_bytes,
+        "lifecycle": {
+            "cli_version": cli_version,
+            "daemon_start": daemon_start,
+            "daemon_status": daemon_status,
+            "daemon_stop": daemon_stop,
+        },
+        "memory_and_threads": {
+            "stdio_idle_mem": stdio_idle_mem,
+            "stdio_idle_threads": stdio_idle_threads,
+            "http_idle_mem": http_idle_mem,
+            "http_idle_threads": http_idle_threads,
+            "mixed_stress_c64_mem": stress_c64_mem,
+        },
+        "protocol": {
+            "tools_count": tools_count,
+            "tools_list_plain_bytes": list_plain_bytes,
+            "health_c64": health_c64,
+            "tools_list_plain_c16": tools_list_plain_c16,
+            "tools_list_gzip_c16": tools_list_gzip_c16,
+            "mixed_stress_c64": stress_c64,
+            "stdio_pipeline_8x_total_ms": stdio_pipe_ms,
+            "stdio_pipeline_8x_count": pipe_n,
+            "stdio_pipeline_8x_errors": pipe_errs,
+            "stdio_pipeline_8x_first_error": pipe_first_err,
+        },
+        "tools": {
+            "list_directory_tree_d3": list_tree_d3,
+            "read_file_4kb": read_4kb,
+            "read_file_512kb": read_512kb,
+            "read_file_line_range": read_line_range,
+            "read_file_batch_20": read_batch_20,
+            "edit_file_replace": edit_replace,
+            "search_filename_cold_ms": search_fn_cold_ms,
+            "search_filename_warm": search_fn_warm,
+            "search_literal_cold_ms": search_lit_cold_ms,
+            "search_literal_warm": search_lit_warm,
+            "search_regex_warm": search_re_warm,
+            "run_shell_10x": run_shell_10x,
+        },
+        "computer": computer_report,
+    });
+
+    if let Some(parent) = args.json_out.parent() && !parent.as_os_str().is_empty() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&args.json_out, serde_json::to_string_pretty(&report)?)?;
+    println!("HostMCP-only benchmark written to {}", args.json_out.display());
+    println!("  binary bytes:          {} ({:.2} MiB)", hostmcp_bytes, hostmcp_bytes as f64 / (1024.0 * 1024.0));
+    println!("  cli --version p50:     {:.2} ms", cli_version.p50_ms);
+    println!("  daemon start/stop p50: {:.2} / {:.2} ms", daemon_start.p50_ms, daemon_stop.p50_ms);
+    println!("  stdio/http idle WS:    {:.2} ({} thr) / {:.2} ({} thr) MiB", stdio_idle_mem.working_set_mb, stdio_idle_threads, http_idle_mem.working_set_mb, http_idle_threads);
+    println!("  c64 peak WS:           {:.2} MiB | RPS: {:.0}", stress_c64_mem.peak_working_set_mb, stress_c64.rps);
+    println!("  tools/list gzip c16:   {:.0} QPS (p50 {:.3} ms)", tools_list_gzip_c16.rps, tools_list_gzip_c16.p50_ms);
+    println!("  stdio 8x pipeline:     {:.2} ms (errs={})", stdio_pipe_ms, pipe_errs);
+    println!("  read batch 20 p50:     {:.3} ms | read 512k p50: {:.3} ms", read_batch_20.p50_ms, read_512kb.p50_ms);
+    println!("  search fn cold/warm:   {:.2} / {:.3} ms", search_fn_cold_ms, search_fn_warm.p50_ms);
+    println!("  search lit cold/warm:  {:.2} / {:.3} ms", search_lit_cold_ms, search_lit_warm.p50_ms);
+    println!("  run_shell 10x p50:     {:.2} ms", run_shell_10x.p50_ms);
+    if computer_report["available"] == true {
+        println!(
+            "  computer cur/win/shot: {:.2} / {:.2} / {:.2} ms",
+            computer_report["cursor"]["p50_ms"].as_f64().unwrap_or(0.0),
+            computer_report["windows"]["p50_ms"].as_f64().unwrap_or(0.0),
+            computer_report["screenshot"]["p50_ms"].as_f64().unwrap_or(0.0),
+        );
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.hostmcp_only {
+        return run_hostmcp_only(&args).await;
+    }
     let bins = discover_bins(&args)?;
     let host = collect_host_info(&bins);
 
@@ -2796,15 +3104,15 @@ async fn main() -> Result<()> {
         stress,
     };
 
-    if let Some(parent) = args.json_out.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = args.json_out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
-    if let Some(parent) = args.md_out.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = args.md_out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     fs::write(&args.json_out, serde_json::to_string_pretty(&report)?)?;
     fs::write(&args.md_out, render_markdown(&report))?;

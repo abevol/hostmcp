@@ -11,7 +11,6 @@ use crate::tunnel::proxy::EdgeProxyRelay;
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -104,22 +103,7 @@ pub fn create_managed_handle(
 }
 
 pub fn command_exists(cmd: &str) -> bool {
-    for flag in ["-V", "--version"] {
-        let mut c = std::process::Command::new(cmd);
-        c.arg(flag)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            c.creation_flags(0x0800_0000);
-        }
-        if c.spawn().is_ok() {
-            return true;
-        }
-    }
-    false
+    crate::tools::system::which_exists(cmd)
 }
 
 pub fn resolve_ssh_binary() -> String {
@@ -149,17 +133,62 @@ pub fn has_ssh_binary() -> bool {
 }
 
 pub fn has_active_tun_interface() -> bool {
-    let explicit = Regex::new(r"(?i)(?:^|[^a-z0-9])(mihomo|clash|meta|sing-?box|wintun)(?:$|[^a-z0-9])").unwrap();
+    static TUN_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let explicit = TUN_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[^a-z0-9])(mihomo|clash|meta|sing-?box|wintun)(?:$|[^a-z0-9])").unwrap()
+    });
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        if let Ok(out) = std::process::Command::new("ipconfig")
-            .creation_flags(0x0800_0000)
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if explicit.is_match(&text) || text.contains("198.18.") || text.contains("198.19.") {
-                return true;
+        use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+            GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+        };
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+        unsafe {
+            let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+            let mut buf_len: u32 = 15 * 1024;
+            let mut buf: Vec<u8> = vec![0u8; buf_len as usize];
+            let mut rc = GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            );
+            if rc == ERROR_BUFFER_OVERFLOW {
+                buf.resize(buf_len as usize, 0);
+                rc = GetAdaptersAddresses(
+                    AF_INET as u32,
+                    flags,
+                    std::ptr::null_mut(),
+                    buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                    &mut buf_len,
+                );
+            }
+            if rc == 0 {
+                let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+                while !cur.is_null() {
+                    let ad = &*cur;
+                    let friendly = wide_ptr_to_string(ad.FriendlyName);
+                    let desc = wide_ptr_to_string(ad.Description);
+                    if explicit.is_match(&friendly) || explicit.is_match(&desc) {
+                        return true;
+                    }
+                    let mut ua = ad.FirstUnicastAddress;
+                    while !ua.is_null() {
+                        let sock = (*ua).Address.lpSockaddr;
+                        if !sock.is_null() && (*sock).sa_family == AF_INET {
+                            let sin = &*(sock as *const SOCKADDR_IN);
+                            let octets = sin.sin_addr.S_un.S_addr.to_ne_bytes();
+                            if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+                                return true;
+                            }
+                        }
+                        ua = (*ua).Next;
+                    }
+                    cur = ad.Next;
+                }
             }
         }
     }
@@ -173,6 +202,22 @@ pub fn has_active_tun_interface() -> bool {
         }
     }
     false
+}
+
+#[cfg(windows)]
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+        if len > 512 {
+            break;
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice)
 }
 
 pub fn build_clean_tunnel_env() -> BTreeMap<String, String> {

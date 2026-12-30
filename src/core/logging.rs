@@ -106,7 +106,7 @@ pub fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn write_bytes_atomic_opts(path: &Path, bytes: &[u8], durable: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -124,7 +124,9 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let write_res = (|| -> io::Result<()> {
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
         drop(f);
         set_owner_only_permissions(&tmp);
         rename_with_retry(&tmp, path)?;
@@ -136,11 +138,19 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_res
 }
 
-pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_bytes_atomic_opts(path, bytes, true)
+}
+
+pub fn write_json_atomic_opts<T: Serialize>(path: &Path, value: &T, durable: bool) -> io::Result<()> {
     let mut bytes = serde_json::to_vec_pretty(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     bytes.push(b'\n');
-    write_bytes_atomic(path, &bytes)
+    write_bytes_atomic_opts(path, &bytes, durable)
+}
+
+pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    write_json_atomic_opts(path, value, true)
 }
 
 pub fn read_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {

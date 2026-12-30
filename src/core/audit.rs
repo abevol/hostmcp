@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use tokio::sync::broadcast;
 
 const MAX_MEMORY_EVENTS: usize = 200;
-const MAX_BATCH_WRITE: usize = 64;
+const MAX_BATCH_WRITE: usize = 256;
+const AUDIT_QUEUE_CAP: usize = 512;
 
 const SAFE_ERROR_CODES: &[&str] = &[
     "INVALID_ARGUMENTS",
@@ -67,12 +68,44 @@ fn sanitize_code(value: &str) -> Option<String> {
     }
 }
 
+fn sanitize_in_place(field: &mut String, max_len: usize) {
+    let trimmed = field.trim();
+    if trimmed.len() == field.len()
+        && trimmed.len() <= max_len
+        && trimmed.bytes().all(|b| b >= 0x20 && b != 0x7f)
+    {
+        return;
+    }
+    let cleaned = sanitize_string(trimmed, max_len).unwrap_or_default();
+    *field = cleaned;
+}
+
+fn sanitize_opt_in_place(field: &mut Option<String>, max_len: usize) {
+    if let Some(s) = field.as_mut() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            *field = None;
+            return;
+        }
+        if trimmed.len() == s.len()
+            && trimmed.len() <= max_len
+            && trimmed.bytes().all(|b| b >= 0x20 && b != 0x7f)
+        {
+            return;
+        }
+        *field = sanitize_string(trimmed, max_len);
+    }
+}
+
 pub fn sanitize_event(mut ev: AuditEvent) -> AuditEvent {
-    ev.tool = sanitize_string(&ev.tool, 128).unwrap_or_default();
-    ev.auth_kind = sanitize_string(&ev.auth_kind, 32).unwrap_or_else(|| "unknown".into());
-    ev.caller = ev.caller.as_deref().and_then(|s| sanitize_string(s, 160));
+    sanitize_in_place(&mut ev.tool, 128);
+    sanitize_in_place(&mut ev.auth_kind, 32);
+    if ev.auth_kind.is_empty() {
+        ev.auth_kind = "unknown".into();
+    }
+    sanitize_opt_in_place(&mut ev.caller, 160);
     ev.error_code = ev.error_code.as_deref().and_then(sanitize_code);
-    ev.error = ev.error.as_deref().and_then(|s| sanitize_string(s, 240));
+    sanitize_opt_in_place(&mut ev.error, 240);
     ev
 }
 
@@ -130,12 +163,12 @@ pub fn build_audit_stats(entries: &[AuditEvent]) -> AuditStats {
 }
 
 enum AuditWriteMsg {
-    Line(Vec<u8>),
+    Event(AuditEvent),
     Flush(mpsc::SyncSender<()>),
 }
 
 struct AuditWriterHandle {
-    tx: Option<mpsc::Sender<AuditWriteMsg>>,
+    tx: Option<mpsc::SyncSender<AuditWriteMsg>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -201,23 +234,60 @@ fn write_audit_line(
     }
 }
 
-fn audit_writer_loop(actions_file: PathBuf, rx: mpsc::Receiver<AuditWriteMsg>) {
+#[allow(clippy::too_many_arguments)]
+fn process_audit_event(
+    mut ev: AuditEvent,
+    actions_file: &Path,
+    bak_file: &Path,
+    writer_opt: &mut Option<BufWriter<File>>,
+    cur_bytes: &mut u64,
+    scratch: &mut Vec<u8>,
+    memory: &Arc<Mutex<VecDeque<AuditEvent>>>,
+    events_tx: &broadcast::Sender<AuditEvent>,
+) {
+    if ev.time.is_empty() {
+        ev.time = Utc::now().to_rfc3339();
+    }
+    let safe = sanitize_event(ev);
+    scratch.clear();
+    if serde_json::to_writer(&mut *scratch, &safe).is_ok() {
+        scratch.push(b'\n');
+        write_audit_line(actions_file, bak_file, writer_opt, cur_bytes, scratch);
+    }
+    if events_tx.receiver_count() > 0 {
+        let _ = events_tx.send(safe.clone());
+    }
+    if let Ok(mut guard) = memory.lock() {
+        guard.push_back(safe);
+        while guard.len() > MAX_MEMORY_EVENTS {
+            guard.pop_front();
+        }
+    }
+}
+
+fn audit_writer_loop(
+    actions_file: PathBuf,
+    memory: Arc<Mutex<VecDeque<AuditEvent>>>,
+    events_tx: broadcast::Sender<AuditEvent>,
+    rx: mpsc::Receiver<AuditWriteMsg>,
+) {
     let bak_file = backup_log_path(&actions_file);
     let mut writer_opt: Option<BufWriter<File>> = None;
     let mut cur_bytes: u64 = 0;
+    let mut scratch = Vec::with_capacity(512);
 
     while let Ok(first) = rx.recv() {
         let mut flush_acks = Vec::new();
         match first {
-            AuditWriteMsg::Line(line) => {
-                write_audit_line(&actions_file, &bak_file, &mut writer_opt, &mut cur_bytes, &line);
+            AuditWriteMsg::Event(ev) => {
+                process_audit_event(ev, &actions_file, &bak_file, &mut writer_opt, &mut cur_bytes, &mut scratch, &memory, &events_tx);
             }
             AuditWriteMsg::Flush(ack) => flush_acks.push(ack),
         }
         for _ in 1..MAX_BATCH_WRITE {
             match rx.try_recv() {
-                Ok(AuditWriteMsg::Line(line)) => {
-                    write_audit_line(&actions_file, &bak_file, &mut writer_opt, &mut cur_bytes, &line);
+                Ok(AuditWriteMsg::Event(ev)) => {
+                    process_audit_event(ev, &actions_file, &bak_file, &mut writer_opt, &mut cur_bytes, &mut scratch, &memory, &events_tx);
                 }
                 Ok(AuditWriteMsg::Flush(ack)) => flush_acks.push(ack),
                 Err(_) => break,
@@ -238,8 +308,9 @@ fn audit_writer_loop(actions_file: PathBuf, rx: mpsc::Receiver<AuditWriteMsg>) {
 #[derive(Clone)]
 pub struct AuditLogger {
     actions_file: PathBuf,
-    writer: Arc<AuditWriterHandle>,
+    writer: Arc<OnceLock<AuditWriterHandle>>,
     memory: Arc<Mutex<VecDeque<AuditEvent>>>,
+    memory_loaded: Arc<OnceLock<()>>,
     events_tx: broadcast::Sender<AuditEvent>,
 }
 
@@ -248,45 +319,60 @@ impl AuditLogger {
         let _ = ensure_private_dir(audit_dir);
         let actions_file = audit_dir.join("actions.jsonl");
         let _ = bound_existing_log(&actions_file, LOG_LIMIT_BYTES);
-
-        let tail_budget = (64 * 1024).max(MAX_MEMORY_EVENTS * 512);
-        let primary_lines = read_tail_lines(&actions_file, tail_budget);
-        let mut combined = if primary_lines.len() >= MAX_MEMORY_EVENTS {
-            primary_lines
-        } else {
-            let mut prev = read_tail_lines(&backup_log_path(&actions_file), tail_budget);
-            prev.extend(primary_lines);
-            prev
-        };
-        if combined.len() > MAX_MEMORY_EVENTS {
-            let drain = combined.len() - MAX_MEMORY_EVENTS;
-            combined.drain(0..drain);
-        }
-
-        let mut memory = VecDeque::with_capacity(MAX_MEMORY_EVENTS);
-        for line in combined {
-            if let Ok(parsed) = serde_json::from_str::<AuditEvent>(&line) {
-                memory.push_back(sanitize_event(parsed));
-            }
-        }
-
-        let (tx, rx) = mpsc::channel::<AuditWriteMsg>();
-        let writer_file = actions_file.clone();
-        let join = std::thread::Builder::new()
-            .name("hostmcp-audit-writer".into())
-            .spawn(move || audit_writer_loop(writer_file, rx))
-            .ok();
         let (events_tx, _) = broadcast::channel(128);
         Self {
             actions_file,
-            writer: Arc::new(AuditWriterHandle { tx: Some(tx), join }),
-            memory: Arc::new(Mutex::new(memory)),
+            writer: Arc::new(OnceLock::new()),
+            memory: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_MEMORY_EVENTS))),
+            memory_loaded: Arc::new(OnceLock::new()),
             events_tx,
         }
     }
 
+    fn ensure_memory_loaded(&self) {
+        self.memory_loaded.get_or_init(|| {
+            let tail_budget = (64 * 1024).max(MAX_MEMORY_EVENTS * 512);
+            let primary_lines = read_tail_lines(&self.actions_file, tail_budget);
+            let mut combined = if primary_lines.len() >= MAX_MEMORY_EVENTS {
+                primary_lines
+            } else {
+                let mut prev = read_tail_lines(&backup_log_path(&self.actions_file), tail_budget);
+                prev.extend(primary_lines);
+                prev
+            };
+            if combined.len() > MAX_MEMORY_EVENTS {
+                let drain = combined.len() - MAX_MEMORY_EVENTS;
+                combined.drain(0..drain);
+            }
+            if let Ok(mut memory) = self.memory.lock() {
+                for line in combined {
+                    if let Ok(parsed) = serde_json::from_str::<AuditEvent>(&line) {
+                        memory.push_back(sanitize_event(parsed));
+                    }
+                }
+            }
+        });
+    }
+
+    fn ensure_writer(&self) -> &AuditWriterHandle {
+        self.writer.get_or_init(|| {
+            self.ensure_memory_loaded();
+            let (tx, rx) = mpsc::sync_channel::<AuditWriteMsg>(AUDIT_QUEUE_CAP);
+            let writer_file = self.actions_file.clone();
+            let memory = self.memory.clone();
+            let events_tx = self.events_tx.clone();
+            let join = std::thread::Builder::new()
+                .name("hostmcp-audit-writer".into())
+                .spawn(move || audit_writer_loop(writer_file, memory, events_tx, rx))
+                .ok();
+            AuditWriterHandle { tx: Some(tx), join }
+        })
+    }
+
     pub fn flush(&self) {
-        if let Some(ref tx) = self.writer.tx {
+        if let Some(handle) = self.writer.get()
+            && let Some(ref tx) = handle.tx
+        {
             let (ack_tx, ack_rx) = mpsc::sync_channel(1);
             if tx.send(AuditWriteMsg::Flush(ack_tx)).is_ok() {
                 let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
@@ -294,27 +380,15 @@ impl AuditLogger {
         }
     }
 
-    pub fn record(&self, mut ev: AuditEvent) {
-        if ev.time.is_empty() {
-            ev.time = Utc::now().to_rfc3339();
+    pub fn record(&self, ev: AuditEvent) {
+        if let Some(ref tx) = self.ensure_writer().tx {
+            let _ = tx.send(AuditWriteMsg::Event(ev));
         }
-        let safe = sanitize_event(ev);
-        if let Some(ref tx) = self.writer.tx
-            && let Ok(mut line) = serde_json::to_vec(&safe)
-        {
-            line.push(b'\n');
-            let _ = tx.send(AuditWriteMsg::Line(line));
-        }
-        if let Ok(mut guard) = self.memory.lock() {
-            guard.push_back(safe.clone());
-            while guard.len() > MAX_MEMORY_EVENTS {
-                guard.pop_front();
-            }
-        }
-        let _ = self.events_tx.send(safe);
     }
 
     pub fn recent(&self, limit: usize) -> Vec<AuditEvent> {
+        self.ensure_memory_loaded();
+        self.flush();
         let cap = limit.max(1);
         let Ok(guard) = self.memory.lock() else {
             return Vec::new();

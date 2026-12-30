@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::net::{TcpListener, SocketAddr};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Command;
 use std::time::Duration;
 
@@ -60,6 +61,44 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
+pub fn wait_pid_exit(pid: u32, timeout: Duration) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return !is_pid_alive(pid);
+            }
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let rc = WaitForSingleObject(handle, ms);
+            CloseHandle(handle);
+            rc == WAIT_OBJECT_0 || !is_pid_alive(pid)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let start = std::time::Instant::now();
+        let mut sleep_ms = 2u64;
+        loop {
+            if !is_pid_alive(pid) {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(sleep_ms));
+            sleep_ms = (sleep_ms * 2).min(25);
+        }
+    }
+}
+
 pub fn terminate_pid(pid: u32, force: bool) -> bool {
     if pid == 0 || !is_pid_alive(pid) {
         return true;
@@ -72,15 +111,19 @@ pub fn terminate_pid(pid: u32, force: bool) -> bool {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("taskkill");
-        if force {
-            cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
-        } else {
-            cmd.args(["/T", "/PID", &pid.to_string()]);
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        let _ = force;
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                let ok = TerminateProcess(handle, 1);
+                CloseHandle(handle);
+                if ok != 0 {
+                    return wait_pid_exit(pid, Duration::from_millis(500));
+                }
+            }
         }
-        cmd.creation_flags(0x0800_0000);
-        let _ = cmd.output();
         !is_pid_alive(pid)
     }
 }
@@ -124,23 +167,46 @@ pub fn inspect_process_identity(pid: u32) -> Option<ProcessIdentity> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let script = format!(
-            "$ErrorActionPreference='SilentlyContinue'; try {{ $p=[System.Diagnostics.Process]::GetProcessById({pid}); $st=0; try {{ $st=([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() }} catch {{}}; Write-Output ($p.ProcessName + '|' + $st) }} catch {{}}"
-        );
-        let out = Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(0x0800_0000)
-            .output()
-            .ok()?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let line = stdout.lines().map(str::trim).rfind(|l| l.contains('|'))?;
-        let (name_raw, ts_raw) = line.rsplit_once('|')?;
-        Some(ProcessIdentity {
-            alive: true,
-            name: normalize_proc_name(name_raw),
-            start_time_ms: ts_raw.trim().parse().unwrap_or(0),
-        })
+        use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows_sys::Win32::System::Threading::{
+            GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return Some(ProcessIdentity {
+                    alive: is_pid_alive(pid),
+                    name: String::new(),
+                    start_time_ms: 0,
+                });
+            }
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let name = if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 && len > 0 {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                normalize_proc_name(&full)
+            } else {
+                String::new()
+            };
+            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let start_time_ms = if GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                let ft = ((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64);
+                const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+                ft.saturating_sub(EPOCH_DIFF_100NS) / 10_000
+            } else {
+                0
+            };
+            CloseHandle(handle);
+            Some(ProcessIdentity {
+                alive: true,
+                name,
+                start_time_ms,
+            })
+        }
     }
     #[cfg(unix)]
     {
@@ -190,7 +256,7 @@ fn instance_registry_path(coord_dir: &Path, instance_key: &str) -> PathBuf {
 
 pub fn register_active_instance(coord_dir: &Path, record: &ActiveInstanceRecord) -> std::io::Result<PathBuf> {
     let path = instance_registry_path(coord_dir, &record.instance_key);
-    write_json_atomic(&path, record)?;
+    crate::core::logging::write_json_atomic_opts(&path, record, false)?;
     Ok(path)
 }
 
@@ -654,6 +720,14 @@ mod tests {
         assert!(!is_excluded_sticky_port(pick.port));
         drop(listener);
         let _ = fs::remove_dir_all(&coord);
+    }
+
+    #[test]
+    fn inspect_process_identity_native_self() {
+        let info = inspect_process_identity(std::process::id()).unwrap();
+        assert!(info.alive);
+        assert!(!info.name.is_empty());
+        assert!(info.start_time_ms > 0);
     }
 
     #[test]

@@ -216,3 +216,36 @@ async fn sse_broadcasts_tools_list_changed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn admin_ui_serves_loopback_and_blocks_spoofed_headers() {
+    let (addr, dir, _tx) = spawn_test_server(&[]).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    let ok_resp = client.get(format!("{base}/__local_admin/ui")).send().await.unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    assert!(ok_resp.headers().get("content-type").unwrap().to_str().unwrap().contains("text/html"));
+    assert!(ok_resp.headers().get("content-security-policy").is_some());
+    assert_eq!(ok_resp.headers().get("x-frame-options").unwrap().to_str().unwrap(), "DENY");
+    let body = ok_resp.text().await.unwrap();
+    assert!(body.contains("history.replaceState"));
+
+    let xff_resp = client
+        .get(format!("{base}/__local_admin/ui"))
+        .header("x-forwarded-for", "1.2.3.4")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(xff_resp.status(), 404);
+
+    let host_resp = client
+        .get(format!("{base}/__local_admin/ui"))
+        .header("host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(host_resp.status(), 404);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

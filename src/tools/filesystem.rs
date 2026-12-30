@@ -1,16 +1,17 @@
-use crate::core::audit::json_byte_len;
-use crate::core::config::{ConfigState, RuntimeConfig};
-use crate::mcp::protocol::{error_result, ok_result};
+use crate::core::config::{assert_public_child_name, ConfigState, RuntimeConfig};
+use crate::core::workspace_index::read_dir_fast;
+use crate::mcp::protocol::{encode_ok_json_result, encode_ok_text_and_struct, error_result, ok_result};
 use crate::tools::patch::apply_patch_operations;
-use crate::tools::{ToolContext, ToolFuture, ToolHandler};
+use crate::tools::{ToolContext, ToolFuture, ToolHandler, ToolOutput, ToolRawFuture};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use zip::ZipArchive;
 
@@ -41,12 +42,36 @@ fn sha256_file(path: &Path) -> Result<String, std::io::Error> {
 }
 
 fn detect_eol(text: &str) -> &'static str {
-    if text.contains("\r\n") { "\r\n" } else { "\n" }
+    if memchr::memmem::find(text.as_bytes(), b"\r\n").is_some() {
+        "\r\n"
+    } else {
+        "\n"
+    }
 }
 
-fn normalize_eol(text: &str, eol: &str) -> String {
-    let lf = text.replace("\r\n", "\n");
-    if eol == "\r\n" { lf.replace('\n', "\r\n") } else { lf }
+fn normalize_eol<'a>(text: &'a str, eol: &str) -> Cow<'a, str> {
+    let has_crlf = memchr::memmem::find(text.as_bytes(), b"\r\n").is_some();
+    if eol == "\n" {
+        if has_crlf {
+            Cow::Owned(text.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(text)
+        }
+    } else if has_crlf {
+        let lf = text.replace("\r\n", "\n");
+        Cow::Owned(lf.replace('\n', "\r\n"))
+    } else if memchr::memchr(b'\n', text.as_bytes()).is_some() {
+        Cow::Owned(text.replace('\n', "\r\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+fn count_lines_fast(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    memchr::memchr_iter(b'\n', text.as_bytes()).count() + 1
 }
 
 fn is_protected_root_or_home(target: &Path) -> bool {
@@ -79,7 +104,7 @@ fn looks_binary(head: &[u8]) -> bool {
     if head.is_empty() {
         return false;
     }
-    if head.contains(&0) {
+    if memchr::memchr(0, head).is_some() {
         return true;
     }
     let non_text = head
@@ -222,6 +247,18 @@ fn build_compact_diff(original: &str, updated: &str, display_path: &str) -> Stri
     out.join("\n")
 }
 
+fn json_escaped_extra_len(raw: &[u8]) -> usize {
+    let mut extra = 0usize;
+    for &b in raw {
+        match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => extra += 1,
+            0x00..=0x1f => extra += 5,
+            _ => {}
+        }
+    }
+    extra
+}
+
 fn walk_dir_entries(
     config: &RuntimeConfig,
     root: &Path,
@@ -231,6 +268,43 @@ fn walk_dir_entries(
     limit: usize,
 ) -> (Vec<Value>, bool, Vec<String>) {
     let st = config.snapshot();
+    // Fast path: if root is already covered by a warm WorkspaceIndex and hidden files aren't requested.
+    if !include_hidden
+        && let Some((root_idx, rel_prefix)) = config.workspace_index().find_covering_root(root)
+        && !root_idx.needs_rebuild.load(std::sync::atomic::Ordering::Acquire)
+    {
+        let mut items = root_idx.list_direct_and_sub(&rel_prefix, max_depth, false);
+        items.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let truncated = items.len() > offset + limit;
+        let out: Vec<Value> = items
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|e| {
+                let rel = if rel_prefix.is_empty() {
+                    e.rel_path.as_str()
+                } else {
+                    e.rel_path
+                        .strip_prefix(&rel_prefix)
+                        .and_then(|s| s.strip_prefix('/'))
+                        .unwrap_or(&e.rel_path)
+                };
+                json!({
+                    "name": e.name(),
+                    "path": rel,
+                    "type": if e.is_dir { "directory" } else { "file" },
+                    "size": e.size,
+                })
+            })
+            .collect();
+        // Only trust index fast path if index actually covers non-empty skipped dirs or regular dirs.
+        if !out.is_empty() {
+            return (out, truncated, Vec::new());
+        }
+    }
+
+    let (initial_in_browser, needs_full_lexical) =
+        crate::core::config::root_needs_full_lexical_check(&st, root);
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
     let mut seen = 0usize;
@@ -238,13 +312,15 @@ fn walk_dir_entries(
 
     #[allow(clippy::too_many_arguments)]
     fn recurse(
-        config: &RuntimeConfig,
         st: &ConfigState,
         dir: &Path,
         root: &Path,
+        rel_dir: &str,
         depth: usize,
         max_depth: usize,
         include_hidden: bool,
+        in_browser: bool,
+        check_home: bool,
         offset: usize,
         limit: usize,
         seen: &mut usize,
@@ -255,74 +331,68 @@ fn walk_dir_entries(
         if *truncated {
             return;
         }
-        let read = match fs::read_dir(dir) {
-            Ok(rd) => rd,
-            Err(_) => {
-                unreadable.push(dir.display().to_string());
-                return;
-            }
-        };
-        let mut items: Vec<(String, fs::DirEntry)> = Vec::new();
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let mut items = read_dir_fast(dir);
+        if items.is_empty() && fs::read_dir(dir).is_err() {
+            unreadable.push(dir.display().to_string());
+            return;
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, is_dir, is_symlink, size, _mtime_ms, _ctime_ms) in items {
             if !include_hidden && name.starts_with('.') {
                 continue;
             }
-            items.push((name, entry));
-        }
-        items.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, entry) in items {
-            let item = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let is_symlink = ft.is_symlink();
-            if config.assert_public_dir_entry(st, &item, is_symlink).is_err() {
+            let (guard_res, next_browser) =
+                assert_public_child_name(st, &name, is_dir, in_browser, check_home);
+            if guard_res.is_err() {
                 continue;
             }
-            let is_dir = ft.is_dir();
-            let is_file = ft.is_file();
+            let item = dir.join(&name);
+            if is_symlink {
+                let real = crate::core::config::canonicalize_existing_prefix(&item);
+                if RuntimeConfig::assert_public_path_lexical(st, &real).is_err() {
+                    continue;
+                }
+            }
+            if check_home && RuntimeConfig::assert_public_path_lexical(st, &item).is_err() {
+                continue;
+            }
             let kind = if is_symlink {
                 "symlink"
             } else if is_dir {
                 "directory"
-            } else if is_file {
-                "file"
             } else {
-                "other"
+                "file"
+            };
+            let rel = if rel_dir.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_dir}/{name}")
             };
             if *seen >= offset {
                 if out.len() >= limit {
                     *truncated = true;
                     return;
                 }
-                let size = if is_file {
-                    entry.metadata().map(|m| m.len()).unwrap_or(0)
-                } else {
-                    0
-                };
-                let rel = item
-                    .strip_prefix(root)
-                    .unwrap_or(&item)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let _ = root;
                 out.push(json!({
                     "name": name,
                     "path": rel,
                     "type": kind,
-                    "size": size,
+                    "size": if is_dir { 0 } else { size },
                 }));
             }
             *seen += 1;
             if is_dir && !is_symlink && depth < max_depth {
                 recurse(
-                    config,
                     st,
                     &item,
                     root,
+                    &rel,
                     depth + 1,
                     max_depth,
                     include_hidden,
+                    next_browser,
+                    check_home,
                     offset,
                     limit,
                     seen,
@@ -338,13 +408,15 @@ fn walk_dir_entries(
     }
 
     recurse(
-        config,
         &st,
         root,
         root,
+        "",
         1,
         max_depth,
         include_hidden,
+        initial_in_browser,
+        needs_full_lexical,
         offset,
         limit,
         &mut seen,
@@ -357,6 +429,164 @@ fn walk_dir_entries(
 
 type SingleReadOutput = Result<(Value, Option<Vec<u8>>), (String, &'static str)>;
 
+fn extract_line_range(raw: &str, start_1: usize, requested_end: Option<usize>, max_lines: usize, with_nums: bool) -> (String, usize, usize, bool) {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return (String::new(), 0, start_1.saturating_sub(1), false);
+    }
+    let end_lim = requested_end
+        .map(|e| e.min(start_1.saturating_add(max_lines).saturating_sub(1)))
+        .unwrap_or_else(|| start_1.saturating_add(max_lines).saturating_sub(1));
+
+    let mut content = String::new();
+    let mut itoa_buf = itoa::Buffer::new();
+    let mut line_no = 1usize;
+    let mut line_start = 0usize;
+    let mut selected_count = 0usize;
+    let mut total_lines = 0usize;
+
+    for nl_pos in memchr::memchr_iter(b'\n', bytes) {
+        total_lines = line_no;
+        if line_no >= start_1 && line_no <= end_lim && selected_count < max_lines {
+            let mut end_idx = nl_pos;
+            if end_idx > line_start && bytes[end_idx - 1] == b'\r' {
+                end_idx -= 1;
+            }
+            if selected_count > 0 {
+                content.push('\n');
+            }
+            if with_nums {
+                content.push_str(itoa_buf.format(line_no));
+                content.push_str(": ");
+            }
+            content.push_str(&raw[line_start..end_idx]);
+            selected_count += 1;
+        }
+        line_start = nl_pos + 1;
+        line_no += 1;
+    }
+
+    // Handle trailing segment after last '\n' if non-empty.
+    if line_start < bytes.len() {
+        total_lines = line_no;
+        if line_no >= start_1 && line_no <= end_lim && selected_count < max_lines {
+            let mut end_idx = bytes.len();
+            if end_idx > line_start && bytes[end_idx - 1] == b'\r' {
+                end_idx -= 1;
+            }
+            if selected_count > 0 {
+                content.push('\n');
+            }
+            if with_nums {
+                content.push_str(itoa_buf.format(line_no));
+                content.push_str(": ");
+            }
+            content.push_str(&raw[line_start..end_idx]);
+            selected_count += 1;
+        }
+    }
+
+    let end_1 = if selected_count == 0 {
+        start_1 - 1
+    } else {
+        start_1 - 1 + selected_count
+    };
+    let truncated = end_1 < total_lines;
+    (content, total_lines, end_1, truncated)
+}
+
+type ParsedRanges = Result<Option<Vec<(usize, usize)>>, (String, &'static str)>;
+
+fn parse_ranges(raw: Option<&Value>) -> ParsedRanges {
+    let Some(val) = raw else { return Ok(None) };
+    let Some(arr) = val.as_array() else {
+        return Err(("ranges must be an array of [startLine, endLine] pairs.".into(), "INVALID_ARGUMENTS"));
+    };
+    if arr.is_empty() || arr.len() > 20 {
+        return Err(("ranges must contain 1 to 20 [startLine, endLine] pairs.".into(), "INVALID_ARGUMENTS"));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let Some(pair) = item.as_array().filter(|a| a.len() == 2) else {
+            return Err((format!("ranges[{i}] must be [startLine, endLine]."), "INVALID_ARGUMENTS"));
+        };
+        let (Some(s), Some(e)) = (pair[0].as_u64(), pair[1].as_u64()) else {
+            return Err((format!("ranges[{i}] elements must be positive integers."), "INVALID_ARGUMENTS"));
+        };
+        if s < 1 || e < s {
+            return Err((format!("ranges[{i}] must satisfy 1 <= startLine <= endLine."), "INVALID_ARGUMENTS"));
+        }
+        out.push((s as usize, e as usize));
+    }
+    Ok(Some(out))
+}
+
+fn build_edit_not_found_hint(haystack: &str, old_s: &str, file_eol: &str) -> (String, Vec<Value>) {
+    let mut hints = Vec::new();
+    let old_has_crlf = old_s.contains("\r\n");
+    let old_has_lf_only = !old_has_crlf && old_s.contains('\n');
+    if (old_has_crlf && file_eol == "\n") || (old_has_lf_only && file_eol == "\r\n") {
+        hints.push(format!(
+            "EOL mismatch: file uses {}.",
+            if file_eol == "\r\n" { "CRLF" } else { "LF" }
+        ));
+    }
+    let anchor_raw = old_s.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let anchor_trim = anchor_raw.trim().to_ascii_lowercase();
+    let anchor_tabs = anchor_raw.starts_with('\t');
+    let anchor_spaces = anchor_raw.starts_with(' ');
+    let mut scored: Vec<(usize, usize, &str)> = Vec::new();
+    if !anchor_trim.is_empty() {
+        let tokens: Vec<&str> = anchor_trim
+            .split_whitespace()
+            .filter(|t| t.len() >= 2)
+            .collect();
+        for (idx, line) in haystack.lines().enumerate() {
+            let lt = line.trim();
+            if lt.is_empty() {
+                continue;
+            }
+            let low = lt.to_ascii_lowercase();
+            let score = if low == anchor_trim {
+                1000
+            } else if low.contains(&anchor_trim) || anchor_trim.contains(&low) {
+                500
+            } else {
+                tokens.iter().filter(|t| low.contains(**t)).count() * 20
+            };
+            if score > 0 {
+                scored.push((score, idx + 1, line));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(3);
+    }
+    if let Some((_, _, first_line)) = scored.first()
+        && ((anchor_tabs && first_line.starts_with(' '))
+            || (anchor_spaces && first_line.starts_with('\t')))
+    {
+        hints.push(format!(
+            "Indentation mismatch: file line uses {}.",
+            if first_line.starts_with('\t') { "tabs" } else { "spaces" }
+        ));
+    }
+    let nearest: Vec<Value> = scored
+        .into_iter()
+        .map(|(_, ln, txt)| {
+            let short: String = txt.trim_end().chars().take(160).collect();
+            json!({ "line": ln, "text": short })
+        })
+        .collect();
+    if !nearest.is_empty() {
+        let lines_desc: Vec<String> = nearest
+            .iter()
+            .map(|n| format!("L{}: {}", n["line"], n["text"].as_str().unwrap_or("")))
+            .collect();
+        hints.push(format!("Nearest: {}", lines_desc.join(" | ")));
+    }
+    (hints.join(" "), nearest)
+}
+
 fn read_single_file(
     config: &RuntimeConfig,
     args: &Value,
@@ -367,13 +597,14 @@ fn read_single_file(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ("path is required.".into(), "INVALID_ARGUMENTS"))?;
-    let file_path = config
-        .resolve_allowed_path(raw_path, true, "read")
+    let (mut f, file_path, meta) = config
+        .open_allowed_file(raw_path, "read")
         .map_err(|e| (e.to_string(), "PATH_DENIED"))?;
-    let mut f = File::open(&file_path).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
-    let meta = f.metadata().map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
     if !meta.is_file() {
-        return Err((format!("Target \"{}\" is not a regular file.", file_path.display()), "INVALID_ARGUMENTS"));
+        return Err((
+            format!("Target \"{}\" is not a regular file.", file_path.display()),
+            "INVALID_ARGUMENTS",
+        ));
     }
 
     let encoding = if args.get("encoding").and_then(|v| v.as_str()) == Some("base64") {
@@ -389,7 +620,9 @@ fn read_single_file(
         .unwrap_or(st.max_read_bytes)
         .clamp(1, st.max_read_bytes.min(1_048_576));
     let has_byte_offset = args.get("byteOffset").is_some();
-    let has_line_opts = args.get("startLine").is_some()
+    let ranges_opt = parse_ranges(args.get("ranges"))?;
+    let has_line_opts = ranges_opt.is_some()
+        || args.get("startLine").is_some()
         || args.get("endLine").is_some()
         || args.get("maxLines").is_some()
         || args.get("offset").is_some()
@@ -397,7 +630,7 @@ fn read_single_file(
         || args.get("withLineNumbers").and_then(|v| v.as_bool()).unwrap_or(false);
     let check_archive_or_binary = encoding == "utf8" && !has_byte_offset && !strict_batch_utf8;
 
-    let check_head = |head: &[u8]| -> Option<Result<(Value, Option<Vec<u8>>), (String, &'static str)>> {
+    let check_head = |head: &[u8]| -> Option<SingleReadOutput> {
         if !check_archive_or_binary {
             return None;
         }
@@ -453,7 +686,10 @@ fn read_single_file(
 
     if encoding == "utf8" && has_line_opts && !has_byte_offset {
         if meta.len() > MAX_LINE_READ_FILE_BYTES {
-            return Err((format!("File size ({}) exceeds line-read limit ({MAX_LINE_READ_FILE_BYTES}).", meta.len()), "INVALID_ARGUMENTS"));
+            return Err((
+                format!("File size ({}) exceeds line-read limit ({MAX_LINE_READ_FILE_BYTES}).", meta.len()),
+                "INVALID_ARGUMENTS",
+            ));
         }
         let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
         f.read_to_end(&mut raw_bytes).map_err(|e| (e.to_string(), "INVALID_ARGUMENTS"))?;
@@ -461,6 +697,32 @@ fn read_single_file(
             return early;
         }
         let raw = String::from_utf8(raw_bytes).map_err(|e| (e.to_string(), "INVALID_ARGUMENTS"))?;
+        let with_nums = args.get("withLineNumbers").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(ranges) = ranges_opt {
+            let mut total_lines = 0usize;
+            let mut range_items = Vec::with_capacity(ranges.len());
+            let mut sections = Vec::with_capacity(ranges.len());
+            for (s, e) in ranges {
+                let (chunk, tl, end_1, _) = extract_line_range(&raw, s, Some(e), (e - s + 1).min(2000), with_nums);
+                total_lines = tl;
+                sections.push(format!("--- L{s}-L{end_1} ---\n{chunk}"));
+                range_items.push(json!({
+                    "startLine": s,
+                    "endLine": end_1,
+                    "content": chunk,
+                }));
+            }
+            let combined = sections.join("\n\n");
+            let payload = json!({
+                "path": file_path.display().to_string(),
+                "encoding": "utf8",
+                "size": meta.len(),
+                "totalLines": total_lines,
+                "ranges": range_items,
+                "content": combined,
+            });
+            return Ok((payload, None));
+        }
         let start_1 = if let Some(s) = args.get("startLine").and_then(|v| v.as_u64()) {
             (s as usize).max(1)
         } else if let Some(off) = args.get("offset").and_then(|v| v.as_u64()) {
@@ -476,39 +738,9 @@ fn read_single_file(
             .unwrap_or(2000)
             .clamp(1, 2000);
         let requested_end = args.get("endLine").and_then(|v| v.as_u64()).map(|n| n as usize);
-        let with_nums = args.get("withLineNumbers").and_then(|v| v.as_bool()).unwrap_or(false);
 
-        let mut total_lines = 0usize;
-        let mut selected_count = 0usize;
-        let mut content = String::new();
-        for (idx, line) in raw.lines().enumerate() {
-            let line_no = idx + 1;
-            total_lines = line_no;
-            if line_no < start_1 || selected_count >= max_lines {
-                continue;
-            }
-            if let Some(end_lim) = requested_end
-                && line_no > end_lim
-            {
-                continue;
-            }
-            if selected_count > 0 {
-                content.push('\n');
-            }
-            if with_nums {
-                use std::fmt::Write as _;
-                let _ = write!(&mut content, "{line_no}: {line}");
-            } else {
-                content.push_str(line);
-            }
-            selected_count += 1;
-        }
-        let end_1 = if selected_count == 0 {
-            start_1 - 1
-        } else {
-            start_1 - 1 + selected_count
-        };
-        let truncated = end_1 < total_lines;
+        let (content, total_lines, end_1, truncated) =
+            extract_line_range(&raw, start_1, requested_end, max_lines, with_nums);
         let payload = json!({
             "path": file_path.display().to_string(),
             "encoding": "utf8",
@@ -531,25 +763,37 @@ fn read_single_file(
     } else {
         0
     };
-    let mut buf = vec![0u8; read_cap];
-    let n = if read_cap > 0 {
-        f.read(&mut buf).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?
-    } else {
-        0
-    };
-    buf.truncate(n);
+    let mut buf = Vec::with_capacity(read_cap);
+    if read_cap > 0 {
+        (&mut f)
+            .take(read_cap as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+    }
+    let n = buf.len();
     if let Some(early) = check_head(&buf[..buf.len().min(4096)]) {
         return early;
     }
     let next_offset = byte_offset + n as u64;
     let eof = next_offset >= meta.len();
 
-    let content = if encoding == "base64" {
-        B64.encode(&buf)
+    let (content, maybe_raw) = if encoding == "base64" {
+        let encoded = B64.encode(&buf);
+        (encoded, if strict_batch_utf8 { Some(buf) } else { None })
     } else if strict_batch_utf8 {
-        String::from_utf8(buf.clone()).map_err(|_| ("Invalid UTF-8 bytes.".into(), "BATCH_UTF8_INVALID"))?
+        match String::from_utf8(buf) {
+            Ok(s) => {
+                let raw = s.as_bytes().to_vec();
+                (s, Some(raw))
+            }
+            Err(_) => return Err(("Invalid UTF-8 bytes.".into(), "BATCH_UTF8_INVALID")),
+        }
     } else {
-        String::from_utf8_lossy(&buf).into_owned()
+        let s = match String::from_utf8(buf) {
+            Ok(valid) => valid,
+            Err(e) => String::from_utf8_lossy(&e.into_bytes()).into_owned(),
+        };
+        (s, None)
     };
 
     let payload = json!({
@@ -563,7 +807,7 @@ fn read_single_file(
         "truncated": !eof,
         "content": content,
     });
-    Ok((payload, Some(buf)))
+    Ok((payload, maybe_raw))
 }
 
 struct ListDirectoryTool;
@@ -588,10 +832,10 @@ impl ToolHandler for ListDirectoryTool {
         })
     }
 
-    fn call<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
+    fn call_raw<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolRawFuture<'a> {
         Box::pin(async move {
             if let Err(e) = ctx.auth.require_read_auth(&ctx.auth_ctx) {
-                return error_result(e.message, Some(e.code));
+                return ToolOutput::error(e.message, Some(e.code));
             }
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".").to_string();
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 3) as usize;
@@ -629,29 +873,66 @@ impl ToolHandler for ListDirectoryTool {
                         payload["unreadableDirs"] = json!(unreadable);
                         payload["warnings"] = json!([format!("Skipped {} unreadable subdirectory(s).", unreadable.len())]);
                     }
-                    ok_result(payload.to_string(), Some(payload))
+                    let struct_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                    ToolOutput {
+                        result_json: encode_ok_json_result(&struct_bytes),
+                        is_error: false,
+                        error_code: None,
+                        error_msg: None,
+                    }
                 }
-                Ok(Err(e)) => error_result(e.to_string(), Some("PATH_DENIED")),
-                Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
+                Ok(Err(e)) => ToolOutput::error(e.to_string(), Some("PATH_DENIED")),
+                Err(e) => ToolOutput::error(e.to_string(), Some("INTERNAL_ERROR")),
             }
         })
+    }
+
+    fn call<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
+        Box::pin(async move { self.call_raw(args, ctx).await.to_value() })
     }
 }
 
 struct ReadFileTool;
 impl ToolHandler for ReadFileTool {
     fn descriptor(&self) -> Value {
+        let ranges_schema = json!({
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer", "minimum": 1 } }
+        });
+        let path_item_obj = json!({
+            "type": "object",
+            "required": ["path"],
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "startLine": { "type": "integer", "minimum": 1 },
+                "endLine": { "type": "integer", "minimum": 1 },
+                "maxLines": { "type": "integer", "minimum": 1, "maximum": 2000 },
+                "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                "byteOffset": { "type": "integer", "minimum": 0 },
+                "withLineNumbers": { "type": "boolean" },
+                "ranges": ranges_schema.clone()
+            }
+        });
         json!({
             "name": "read_file",
             "title": "Read file",
-            "description": "Read text, auto-extract docx/xlsx/pptx/zip, or raw base64; supports batch paths[] and line ranges.",
+            "description": "Read text/base64 or auto-extract docx/xlsx/pptx/zip; supports batch paths[] and multi-ranges.",
             "annotations": { "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false, "idempotentHint": true },
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "path": { "type": "string", "minLength": 1 },
-                    "paths": { "type": "array", "minItems": 1, "maxItems": 20, "items": { "type": "string", "minLength": 1 } },
+                    "paths": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": { "oneOf": [{ "type": "string", "minLength": 1 }, path_item_obj] }
+                    },
+                    "ranges": ranges_schema,
                     "encoding": { "type": "string", "enum": ["utf8", "base64"] },
                     "maxBytes": { "type": "integer", "minimum": 1, "maximum": 1048576 },
                     "offset": { "type": "integer", "minimum": 0 },
@@ -666,148 +947,243 @@ impl ToolHandler for ReadFileTool {
         })
     }
 
-    fn call<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
+    fn call_raw<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolRawFuture<'a> {
         Box::pin(async move {
             if let Err(e) = ctx.auth.require_read_auth(&ctx.auth_ctx) {
-                return error_result(e.message, Some(e.code));
+                return ToolOutput::error(e.message, Some(e.code));
             }
             let has_path = args.get("path").is_some();
             let has_paths = args.get("paths").is_some();
             if has_path == has_paths {
-                return error_result("Specify exactly one of path or paths.", Some("INVALID_ARGUMENTS"));
+                return ToolOutput::error("Specify exactly one of path or paths.", Some("INVALID_ARGUMENTS"));
             }
             if has_paths {
                 let Some(arr) = args.get("paths").and_then(|v| v.as_array()) else {
-                    return error_result("paths must be an array.", Some("INVALID_ARGUMENTS"));
+                    return ToolOutput::error("paths must be an array.", Some("INVALID_ARGUMENTS"));
                 };
                 if arr.is_empty() || arr.len() > 20 {
-                    return error_result("paths must contain 1 to 20 valid paths.", Some("INVALID_ARGUMENTS"));
+                    return ToolOutput::error("paths must contain 1 to 20 valid paths.", Some("INVALID_ARGUMENTS"));
                 }
                 let arr_owned = arr.clone();
                 let cfg = ctx.config.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let mut results: Vec<Value> = (0..arr_owned.len())
-                        .map(|i| json!({ "index": i, "ok": false, "code": "BATCH_LIMIT" }))
-                        .collect();
-                    let render = |res: &[Value]| {
-                        let payload = json!({
-                            "results": res,
-                            "responseLimitBytes": MAX_BATCH_READ_RESPONSE_BYTES,
-                            "responseLimitScope": "tool_result_json",
-                        });
-                        ok_result(payload.to_string(), Some(payload))
-                    };
-                    let rendered_len = |res: &[Value]| -> usize {
-                        let payload = json!({
-                            "results": res,
-                            "responseLimitBytes": MAX_BATCH_READ_RESPONSE_BYTES,
-                            "responseLimitScope": "tool_result_json",
-                        });
-                        let text_len = json_byte_len(&payload).unwrap_or(0) as usize;
-                        // Conservative check via exact tool_result_json serialization without cloning payload text twice.
-                        let envelope = json!({
-                            "content": [{ "type": "text", "text": payload.to_string() }],
-                            "structuredContent": payload,
-                        });
-                        json_byte_len(&envelope).map(|v| v as usize).unwrap_or(text_len)
-                    };
-                    for (index, item) in arr_owned.iter().enumerate() {
-                        let Some(p) = item.as_str().filter(|s| !s.is_empty() && s.len() <= 4096) else {
-                            results[index] = json!({ "index": index, "ok": false, "code": "READ_FAILED" });
-                            continue;
-                        };
+                    let count = arr_owned.len();
+                    let read_one = |index: usize, item: &Value| -> (Value, Option<Vec<u8>>) {
                         let mut sub = args.clone();
-                        if let Some(m) = sub.as_object_mut() {
-                            m.remove("paths");
+                        let Some(m) = sub.as_object_mut() else {
+                            return (json!({ "index": index, "ok": false, "code": "READ_FAILED" }), None);
+                        };
+                        m.remove("paths");
+                        if let Some(p) = item.as_str().filter(|s| !s.is_empty() && s.len() <= 4096) {
                             m.insert("path".into(), json!(p));
-                        }
-                        match read_single_file(&cfg, &sub, true) {
-                            Ok((original, maybe_raw)) => {
-                                results[index] = json!({ "index": index, "ok": true, "file": original, "limitedByBatchBudget": false });
-                                if rendered_len(&results) <= MAX_BATCH_READ_RESPONSE_BYTES {
-                                    continue;
-                                }
-                                let Some(raw_bytes) = maybe_raw else {
-                                    results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT", "reason": "USE_SMALLER_RANGE_OR_BYTE_OFFSET" });
-                                    continue;
-                                };
-                                let encoded = original.get("encoding").and_then(|v| v.as_str()) == Some("base64");
-                                let base_off = original.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let total_sz = original.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                                let make_partial = |len: usize| {
-                                    let mut end = len.min(raw_bytes.len());
-                                    if !encoded {
-                                        while end > 0 && end < raw_bytes.len() && (raw_bytes[end] & 0xc0) == 0x80 {
-                                            end -= 1;
-                                        }
-                                    }
-                                    let next_off = base_off + end as u64;
-                                    let eof = next_off >= total_sz;
-                                    let mut fobj = original.clone();
-                                    if let Some(m) = fobj.as_object_mut() {
-                                        let txt = if encoded {
-                                            B64.encode(&raw_bytes[..end])
-                                        } else {
-                                            String::from_utf8_lossy(&raw_bytes[..end]).into_owned()
-                                        };
-                                        m.insert("content".into(), json!(txt));
-                                        m.insert("bytesRead".into(), json!(end));
-                                        m.insert("nextOffset".into(), json!(next_off));
-                                        m.insert("eof".into(), json!(eof));
-                                        m.insert("truncated".into(), json!(!eof));
-                                    }
-                                    json!({ "index": index, "ok": true, "file": fobj, "limitedByBatchBudget": end < raw_bytes.len() })
-                                };
-                                let mut low = 0usize;
-                                let mut high = raw_bytes.len();
-                                while low < high {
-                                    let mid = (low + high).div_ceil(2);
-                                    results[index] = make_partial(mid);
-                                    if rendered_len(&results) <= MAX_BATCH_READ_RESPONSE_BYTES {
-                                        low = mid;
-                                    } else {
-                                        high = mid - 1;
-                                    }
-                                }
-                                if low == 0 {
-                                    results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT" });
-                                } else {
-                                    results[index] = make_partial(low);
+                        } else if let Some(obj) = item.as_object() {
+                            let Some(p) = obj.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && s.len() <= 4096) else {
+                                return (json!({ "index": index, "ok": false, "code": "READ_FAILED" }), None);
+                            };
+                            m.insert("path".into(), json!(p));
+                            for (k, v) in obj {
+                                if k != "path" {
+                                    m.insert(k.clone(), v.clone());
                                 }
                             }
-                            Err((_, "BATCH_UTF8_INVALID")) => {
-                                results[index] = json!({
+                        } else {
+                            return (json!({ "index": index, "ok": false, "code": "READ_FAILED" }), None);
+                        }
+                        match read_single_file(&cfg, &sub, true) {
+                            Ok((original, maybe_raw)) => (
+                                json!({ "index": index, "ok": true, "file": original, "limitedByBatchBudget": false }),
+                                maybe_raw,
+                            ),
+                            Err((_, "BATCH_UTF8_INVALID")) => (
+                                json!({
                                     "index": index,
                                     "ok": false,
                                     "code": "UTF8_BYTES_INVALID",
                                     "retryEncoding": "base64",
                                     "byteOffset": args.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0),
-                                });
+                                }),
+                                None,
+                            ),
+                            Err(_) => (json!({ "index": index, "ok": false, "code": "READ_FAILED" }), None),
+                        }
+                    };
+
+                    // Read batch items in parallel when batch size > 4, preserving index order.
+                    let mut fetched: Vec<(Value, Option<Vec<u8>>)> = if count > 4 {
+                        let workers = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(4)
+                            .clamp(2, 6)
+                            .min(count);
+                        let chunk_size = count.div_ceil(workers);
+                        let mut ordered: Vec<Option<(Value, Option<Vec<u8>>)>> = (0..count).map(|_| None).collect();
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = arr_owned
+                                .chunks(chunk_size)
+                                .enumerate()
+                                .map(|(ci, chunk)| {
+                                    let base_idx = ci * chunk_size;
+                                    let read_ref = &read_one;
+                                    scope.spawn(move || {
+                                        chunk
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(j, item)| (base_idx + j, read_ref(base_idx + j, item)))
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            for h in handles {
+                                if let Ok(part) = h.join() {
+                                    for (idx, val) in part {
+                                        ordered[idx] = Some(val);
+                                    }
+                                }
                             }
-                            Err(_) => {
-                                results[index] = json!({ "index": index, "ok": false, "code": "READ_FAILED" });
+                        });
+                        ordered
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, o)| o.unwrap_or_else(|| (json!({ "index": i, "ok": false, "code": "READ_FAILED" }), None)))
+                            .collect()
+                    } else {
+                        arr_owned.iter().enumerate().map(|(i, it)| read_one(i, it)).collect()
+                    };
+
+                    // O(N) incremental budget tracker (exact envelope byte size: content[0].text escaped + structuredContent verbatim).
+                    let limit_items: Vec<Value> = (0..count)
+                        .map(|i| json!({ "index": i, "ok": false, "code": "BATCH_LIMIT" }))
+                        .collect();
+                    let limit_sizes: Vec<usize> = limit_items
+                        .iter()
+                        .map(|v| {
+                            let b = serde_json::to_vec(v).unwrap_or_default();
+                            b.len() * 2 + json_escaped_extra_len(&b)
+                        })
+                        .collect();
+                    let empty_struct = serde_json::to_vec(&json!({
+                        "results": [],
+                        "responseLimitBytes": MAX_BATCH_READ_RESPONSE_BYTES,
+                        "responseLimitScope": "tool_result_json",
+                    }))
+                    .unwrap_or_default();
+                    // +16 covers ,"isError":false added by ToolOutput::to_value; commas appear twice (text + structured).
+                    let empty_envelope_overhead =
+                        encode_ok_json_result(&empty_struct).len() + 16 + count.saturating_sub(1) * 2;
+                    let mut total_est: usize = empty_envelope_overhead + limit_sizes.iter().sum::<usize>();
+                    let mut results: Vec<Value> = limit_items;
+
+                    let encoded_mode = args.get("encoding").and_then(|v| v.as_str()) == Some("base64");
+                    let base_off = args.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0);
+
+                    for index in 0..count {
+                        let (item_val, maybe_raw) = std::mem::replace(&mut fetched[index], (Value::Null, None));
+                        let item_bytes = serde_json::to_vec(&item_val).unwrap_or_default();
+                        let item_cost = item_bytes.len() * 2 + json_escaped_extra_len(&item_bytes);
+                        let delta = item_cost as isize - limit_sizes[index] as isize;
+                        if (total_est as isize + delta) as usize <= MAX_BATCH_READ_RESPONSE_BYTES {
+                            total_est = (total_est as isize + delta) as usize;
+                            results[index] = item_val;
+                            continue;
+                        }
+                        if item_val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                            results[index] = item_val;
+                            continue;
+                        }
+                        let Some(raw_bytes) = maybe_raw else {
+                            results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT", "reason": "USE_SMALLER_RANGE_OR_BYTE_OFFSET" });
+                            continue;
+                        };
+                        let original = item_val.get("file").cloned().unwrap_or(Value::Null);
+                        let total_sz = original.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let make_partial = |len: usize| -> (Value, usize) {
+                            let mut end = len.min(raw_bytes.len());
+                            if !encoded_mode {
+                                while end > 0 && end < raw_bytes.len() && (raw_bytes[end] & 0xc0) == 0x80 {
+                                    end -= 1;
+                                }
+                            }
+                            let next_off = base_off + end as u64;
+                            let eof = next_off >= total_sz;
+                            let mut fobj = original.clone();
+                            if let Some(m) = fobj.as_object_mut() {
+                                let txt = if encoded_mode {
+                                    B64.encode(&raw_bytes[..end])
+                                } else {
+                                    String::from_utf8_lossy(&raw_bytes[..end]).into_owned()
+                                };
+                                m.insert("content".into(), json!(txt));
+                                m.insert("bytesRead".into(), json!(end));
+                                m.insert("nextOffset".into(), json!(next_off));
+                                m.insert("eof".into(), json!(eof));
+                                m.insert("truncated".into(), json!(!eof));
+                            }
+                            let v = json!({ "index": index, "ok": true, "file": fobj, "limitedByBatchBudget": end < raw_bytes.len() });
+                            let b = serde_json::to_vec(&v).unwrap_or_default();
+                            let cost = b.len() * 2 + json_escaped_extra_len(&b);
+                            (v, cost)
+                        };
+                        let base_without_this = total_est.saturating_sub(limit_sizes[index]);
+                        let mut low = 0usize;
+                        let mut high = raw_bytes.len();
+                        while low < high {
+                            let mid = (low + high).div_ceil(2);
+                            let (_, cost) = make_partial(mid);
+                            if base_without_this + cost <= MAX_BATCH_READ_RESPONSE_BYTES {
+                                low = mid;
+                            } else {
+                                high = mid - 1;
                             }
                         }
+                        if low == 0 {
+                            results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT" });
+                        } else {
+                            let (partial_val, cost) = make_partial(low);
+                            results[index] = partial_val;
+                            total_est = base_without_this + cost;
+                        }
                     }
-                    render(&results)
+
+                    let payload = json!({
+                        "results": results,
+                        "responseLimitBytes": MAX_BATCH_READ_RESPONSE_BYTES,
+                        "responseLimitScope": "tool_result_json",
+                    });
+                    let struct_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                    ToolOutput {
+                        result_json: encode_ok_json_result(&struct_bytes),
+                        is_error: false,
+                        error_code: None,
+                        error_msg: None,
+                    }
                 })
                 .await;
                 return match res {
                     Ok(v) => v,
-                    Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
+                    Err(e) => ToolOutput::error(e.to_string(), Some("INTERNAL_ERROR")),
                 };
             }
 
             let cfg = ctx.config.clone();
             match tokio::task::spawn_blocking(move || read_single_file(&cfg, &args, false)).await {
                 Ok(Ok((payload, _))) => {
-                    let text = payload.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    ok_result(text, Some(payload))
+                    let struct_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                    let text = payload.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    ToolOutput {
+                        result_json: encode_ok_text_and_struct(text, &struct_bytes),
+                        is_error: false,
+                        error_code: None,
+                        error_msg: None,
+                    }
                 }
-                Ok(Err((msg, code))) => error_result(msg, Some(code)),
-                Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
+                Ok(Err((msg, code))) => ToolOutput::error(msg, Some(code)),
+                Err(e) => ToolOutput::error(e.to_string(), Some("INTERNAL_ERROR")),
             }
         })
+    }
+
+    fn call<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
+        Box::pin(async move { self.call_raw(args, ctx).await.to_value() })
     }
 }
 
@@ -841,48 +1217,67 @@ impl ToolHandler for WriteFileTool {
             if let Err(e) = ctx.auth.require_capability("ALLOW_WRITES", allow, pin, &ctx.auth_ctx) {
                 return error_result(e.message, Some(e.code));
             }
-            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(ToOwned::to_owned) else {
                 return error_result("path is required.", Some("INVALID_ARGUMENTS"));
             };
-            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("overwrite");
-            let encoding = args.get("encoding").and_then(|v| v.as_str()).unwrap_or("utf8");
-            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            let file_path = match ctx.config.resolve_allowed_path(raw_path, false, "write") {
-                Ok(p) => p,
-                Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-            };
-            if let Some(parent) = file_path.parent()
-                && let Err(e) = fs::create_dir_all(parent)
-            {
-                return error_result(e.to_string(), Some("INTERNAL_ERROR"));
-            }
-            let bytes = if encoding == "base64" {
-                let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
-                match B64.decode(compact) {
-                    Ok(b) => b,
-                    Err(e) => return error_result(format!("Invalid base64: {e}"), Some("INVALID_ARGUMENTS")),
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("overwrite").to_string();
+            let encoding = args.get("encoding").and_then(|v| v.as_str()).unwrap_or("utf8").to_string();
+            let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let cfg = ctx.config.clone();
+
+            match tokio::task::spawn_blocking(move || {
+                let file_path = cfg.resolve_allowed_path(&raw_path, false, "write")
+                    .map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                let decoded_storage: Vec<u8>;
+                let bytes: &[u8] = if encoding == "base64" {
+                    let compact: String = content.chars().filter(|c| !c.is_whitespace()).collect();
+                    decoded_storage = B64
+                        .decode(compact)
+                        .map_err(|e| (format!("Invalid base64: {e}"), "INVALID_ARGUMENTS"))?;
+                    &decoded_storage
+                } else {
+                    content.as_bytes()
+                };
+
+                let do_write = || -> std::io::Result<()> {
+                    match mode.as_str() {
+                        "append" => OpenOptions::new().create(true).append(true).open(&file_path)?.write_all(bytes),
+                        "create" => OpenOptions::new().create_new(true).write(true).open(&file_path)?.write_all(bytes),
+                        _ => fs::write(&file_path, bytes),
+                    }
+                };
+                if let Err(err) = do_write() {
+                    if err.kind() == std::io::ErrorKind::NotFound
+                        && let Some(parent) = file_path.parent()
+                    {
+                        fs::create_dir_all(parent).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        do_write().map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                    } else {
+                        return Err((err.to_string(), "INTERNAL_ERROR"));
+                    }
                 }
-            } else {
-                content.as_bytes().to_vec()
-            };
-            let write_res = match mode {
-                "append" => OpenOptions::new().create(true).append(true).open(&file_path).and_then(|mut f| f.write_all(&bytes)),
-                "create" => OpenOptions::new().create_new(true).write(true).open(&file_path).and_then(|mut f| f.write_all(&bytes)),
-                _ => fs::write(&file_path, &bytes),
-            };
-            if let Err(e) = write_res {
-                return error_result(e.to_string(), Some("INTERNAL_ERROR"));
+                let total_size = if mode == "append" {
+                    fs::metadata(&file_path).map(|m| m.len()).unwrap_or(bytes.len() as u64)
+                } else {
+                    bytes.len() as u64
+                };
+                cfg.workspace_index().notify_mutated(&file_path);
+                let payload = json!({
+                    "path": file_path.display().to_string(),
+                    "mode": mode,
+                    "encoding": encoding,
+                    "bytesWritten": bytes.len(),
+                    "totalSize": total_size,
+                    "sha256": sha256_hex(bytes),
+                });
+                Ok::<Value, (String, &'static str)>(payload)
+            })
+            .await
+            {
+                Ok(Ok(payload)) => ok_result(payload.to_string(), Some(payload)),
+                Ok(Err((msg, code))) => error_result(msg, Some(code)),
+                Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
             }
-            let total_size = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(bytes.len() as u64);
-            let payload = json!({
-                "path": file_path.display().to_string(),
-                "mode": mode,
-                "encoding": encoding,
-                "bytesWritten": bytes.len(),
-                "totalSize": total_size,
-                "sha256": sha256_hex(&bytes),
-            });
-            ok_result(payload.to_string(), Some(payload))
         })
     }
 }
@@ -938,146 +1333,171 @@ impl ToolHandler for EditFileTool {
             if let Err(e) = ctx.auth.require_capability("ALLOW_WRITES", allow, pin, &ctx.auth_ctx) {
                 return error_result(e.message, Some(e.code));
             }
-            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(ToOwned::to_owned) else {
                 return error_result("path is required.", Some("INVALID_ARGUMENTS"));
             };
-            let file_path = match ctx.config.resolve_allowed_path(raw_path, true, "write") {
-                Ok(p) => p,
-                Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-            };
-            let meta = match fs::metadata(&file_path) {
-                Ok(m) if m.is_file() => m,
-                _ => return error_result("Target is not a regular file.", Some("INVALID_ARGUMENTS")),
-            };
-            if meta.len() > MAX_LINE_READ_FILE_BYTES {
-                return error_result("File exceeds edit_file size limit.", Some("INVALID_ARGUMENTS"));
-            }
+            let cfg = ctx.config.clone();
 
-            let has_single = args.get("old_string").is_some()
-                || args.get("new_string").is_some()
-                || args.get("replace_all").is_some()
-                || args.get("expected_replacements").is_some();
-            let has_edits = args.get("edits").is_some();
-            let has_line = args.get("startLine").is_some()
-                || args.get("endLine").is_some()
-                || args.get("content").is_some();
-            if (has_single as u8 + has_edits as u8 + has_line as u8) != 1 {
-                return error_result(
-                    "Use exactly one of old_string/new_string, edits[], or startLine/content.",
-                    Some("INVALID_ARGUMENTS"),
-                );
-            }
-            let original = match fs::read_to_string(&file_path) {
-                Ok(s) => s,
-                Err(e) => return error_result(e.to_string(), Some("INVALID_ARGUMENTS")),
-            };
-            let eol = detect_eol(&original);
-            let lines_before = if original.is_empty() { 0 } else { original.replace("\r\n", "\n").split('\n').count() };
-            let mut updated = original.clone();
-            let mut replacements = 0usize;
-            let mut edits_applied = 0usize;
+            match tokio::task::spawn_blocking(move || {
+                type EditErr = (String, &'static str, Option<(String, Vec<Value>)>);
+                let (mut f, file_path, meta) = cfg
+                    .open_allowed_file(&raw_path, "write")
+                    .map_err(|e| (e.to_string(), "PATH_DENIED", None))?;
+                if !meta.is_file() {
+                    return Err(("Target is not a regular file.".into(), "INVALID_ARGUMENTS", None));
+                }
+                if meta.len() > MAX_LINE_READ_FILE_BYTES {
+                    return Err(("File exceeds edit_file size limit.".into(), "INVALID_ARGUMENTS", None));
+                }
 
-            if has_line {
-                let Some(start_line) = args.get("startLine").and_then(|v| v.as_u64()).map(|n| n as usize) else {
-                    return error_result("startLine is required for line mode.", Some("INVALID_ARGUMENTS"));
-                };
-                let Some(rep_raw) = args.get("content").and_then(|v| v.as_str()) else {
-                    return error_result("content is required for line mode.", Some("INVALID_ARGUMENTS"));
-                };
-                let norm = original.replace("\r\n", "\n");
-                let had_trailing = norm.ends_with('\n');
-                let mut lines: Vec<String> = if norm.is_empty() {
-                    Vec::new()
-                } else {
-                    norm.split('\n').map(ToOwned::to_owned).collect()
-                };
-                if had_trailing {
-                    lines.pop();
+                let has_single = args.get("old_string").is_some()
+                    || args.get("new_string").is_some()
+                    || args.get("replace_all").is_some()
+                    || args.get("expected_replacements").is_some();
+                let has_edits = args.get("edits").is_some();
+                let has_line = args.get("startLine").is_some()
+                    || args.get("endLine").is_some()
+                    || args.get("content").is_some();
+                if (has_single as u8 + has_edits as u8 + has_line as u8) != 1 {
+                    return Err((
+                        "Use exactly one of old_string/new_string, edits[], or startLine/content.".into(),
+                        "INVALID_ARGUMENTS",
+                        None,
+                    ));
                 }
-                let end_line = args.get("endLine").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(start_line);
-                if start_line < 1 || start_line > lines.len() + 1 || end_line + 1 < start_line || end_line > lines.len() {
-                    return error_result("startLine/endLine out of range.", Some("INVALID_ARGUMENTS"));
-                }
-                let rep_norm = rep_raw.replace("\r\n", "\n");
-                let mut rep_lines: Vec<String> = if rep_norm.is_empty() {
-                    Vec::new()
-                } else {
-                    rep_norm.split('\n').map(ToOwned::to_owned).collect()
-                };
-                if !rep_lines.is_empty() && rep_norm.ends_with('\n') {
-                    rep_lines.pop();
-                }
-                let del_end = if end_line >= start_line { end_line } else { start_line - 1 };
-                lines.splice(start_line - 1..del_end, rep_lines);
-                updated = if lines.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}{}", lines.join(eol), if had_trailing { eol } else { "" })
-                };
-                replacements = 1;
-                edits_applied = 1;
-            } else {
-                let edit_list: Vec<Value> = if has_edits {
-                    args.get("edits").and_then(|v| v.as_array()).cloned().unwrap_or_default()
-                } else {
-                    vec![json!({
-                        "old_string": args.get("old_string").and_then(|v| v.as_str()).unwrap_or(""),
-                        "new_string": args.get("new_string").and_then(|v| v.as_str()).unwrap_or(""),
-                        "replace_all": args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
-                        "expected_replacements": args.get("expected_replacements"),
-                    })]
-                };
-                if edit_list.is_empty() {
-                    return error_result("Provide at least one edit.", Some("INVALID_ARGUMENTS"));
-                }
-                for (i, item) in edit_list.iter().enumerate() {
-                    let old_s = item.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
-                    if old_s.is_empty() {
-                        return error_result(format!("Edit #{} has an empty old_string.", i + 1), Some("INVALID_ARGUMENTS"));
-                    }
-                    let new_s = item.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
-                    let replace_all = item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let expected = item.get("expected_replacements").and_then(|v| v.as_u64()).map(|n| n as usize);
-                    let needle = normalize_eol(old_s, eol);
-                    let rep = normalize_eol(new_s, eol);
-                    let count = updated.matches(&needle).count();
-                    if count == 0 {
-                        return error_result(format!("Edit #{}: old_string not found.", i + 1), Some("NOT_FOUND"));
-                    }
-                    if let Some(exp) = expected && count != exp {
-                        return error_result(format!("Edit #{}: expected {exp} occurrence(s), found {count}.", i + 1), Some("INVALID_ARGUMENTS"));
-                    }
-                    if !replace_all && expected.is_none() && count > 1 {
-                        return error_result(format!("Edit #{}: matched {count} times; provide more context or set replace_all: true.", i + 1), Some("INVALID_ARGUMENTS"));
-                    }
-                    updated = if replace_all || expected.is_some_and(|e| e > 1) {
-                        updated.replace(&needle, &rep)
-                    } else {
-                        updated.replacen(&needle, &rep, 1)
+                let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
+                f.read_to_end(&mut raw_bytes).map_err(|e| (e.to_string(), "INVALID_ARGUMENTS", None))?;
+                drop(f);
+                let original = String::from_utf8(raw_bytes).map_err(|e| (e.to_string(), "INVALID_ARGUMENTS", None))?;
+                let eol = detect_eol(&original);
+                let lines_before = count_lines_fast(&original);
+                let mut updated = String::new();
+                let mut replacements = 0usize;
+                let mut edits_applied = 0usize;
+
+                if has_line {
+                    let Some(start_line) = args.get("startLine").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+                        return Err(("startLine is required for line mode.".into(), "INVALID_ARGUMENTS", None));
                     };
-                    replacements += count;
-                    edits_applied += 1;
+                    let Some(rep_raw) = args.get("content").and_then(|v| v.as_str()) else {
+                        return Err(("content is required for line mode.".into(), "INVALID_ARGUMENTS", None));
+                    };
+                    let norm = normalize_eol(&original, "\n");
+                    let had_trailing = norm.ends_with('\n');
+                    let mut lines: Vec<&str> = if norm.is_empty() {
+                        Vec::new()
+                    } else {
+                        norm.split('\n').collect()
+                    };
+                    if had_trailing {
+                        lines.pop();
+                    }
+                    let end_line = args.get("endLine").and_then(|v| v.as_u64()).map(|n| n as usize).unwrap_or(start_line);
+                    if start_line < 1 || start_line > lines.len() + 1 || end_line + 1 < start_line || end_line > lines.len() {
+                        return Err(("startLine/endLine out of range.".into(), "INVALID_ARGUMENTS", None));
+                    }
+                    let rep_norm = normalize_eol(rep_raw, "\n");
+                    let mut rep_lines: Vec<&str> = if rep_norm.is_empty() {
+                        Vec::new()
+                    } else {
+                        rep_norm.split('\n').collect()
+                    };
+                    if !rep_lines.is_empty() && rep_norm.ends_with('\n') {
+                        rep_lines.pop();
+                    }
+                    let del_end = if end_line >= start_line { end_line } else { start_line - 1 };
+                    lines.splice(start_line - 1..del_end, rep_lines);
+                    updated = if lines.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}{}", lines.join(eol), if had_trailing { eol } else { "" })
+                    };
+                    replacements = 1;
+                    edits_applied = 1;
+                } else {
+                    updated.clone_from(&original);
+                    let single_arr;
+                    let edit_list: &[Value] = if has_edits {
+                        args.get("edits").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[])
+                    } else {
+                        single_arr = [json!({
+                            "old_string": args.get("old_string").and_then(|v| v.as_str()).unwrap_or(""),
+                            "new_string": args.get("new_string").and_then(|v| v.as_str()).unwrap_or(""),
+                            "replace_all": args.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "expected_replacements": args.get("expected_replacements"),
+                        })];
+                        &single_arr
+                    };
+                    if edit_list.is_empty() {
+                        return Err(("Provide at least one edit.".into(), "INVALID_ARGUMENTS", None));
+                    }
+                    for (i, item) in edit_list.iter().enumerate() {
+                        let old_s = item.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
+                        if old_s.is_empty() {
+                            return Err((format!("Edit #{} has an empty old_string.", i + 1), "INVALID_ARGUMENTS", None));
+                        }
+                        let new_s = item.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
+                        let replace_all = item.get("replace_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let expected = item.get("expected_replacements").and_then(|v| v.as_u64()).map(|n| n as usize);
+                        let needle = normalize_eol(old_s, eol);
+                        let rep = normalize_eol(new_s, eol);
+                        let count = memchr::memmem::find_iter(updated.as_bytes(), needle.as_bytes()).count();
+                        if count == 0 {
+                            let (hint, nearest) = build_edit_not_found_hint(&updated, old_s, eol);
+                            let msg = if hint.is_empty() {
+                                format!("Edit #{}: old_string not found.", i + 1)
+                            } else {
+                                format!("Edit #{}: old_string not found. {hint}", i + 1)
+                            };
+                            return Err((msg, "NOT_FOUND", Some((hint, nearest))));
+                        }
+                        if let Some(exp) = expected && count != exp {
+                            return Err((format!("Edit #{}: expected {exp} occurrence(s), found {count}.", i + 1), "INVALID_ARGUMENTS", None));
+                        }
+                        if !replace_all && expected.is_none() && count > 1 {
+                            return Err((format!("Edit #{}: matched {count} times; provide more context or set replace_all: true.", i + 1), "INVALID_ARGUMENTS", None));
+                        }
+                        updated = if replace_all || expected.is_some_and(|e| e > 1) {
+                            updated.replace(needle.as_ref(), rep.as_ref())
+                        } else {
+                            updated.replacen(needle.as_ref(), rep.as_ref(), 1)
+                        };
+                        replacements += count;
+                        edits_applied += 1;
+                    }
                 }
-            }
 
-            let dry_run = args.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !dry_run && let Err(e) = fs::write(&file_path, &updated) {
-                return error_result(e.to_string(), Some("INTERNAL_ERROR"));
+                let dry_run = args.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !dry_run {
+                    fs::write(&file_path, &updated).map_err(|e| (e.to_string(), "INTERNAL_ERROR", None))?;
+                    cfg.workspace_index().notify_mutated(&file_path);
+                }
+                let lines_after = count_lines_fast(&updated);
+                let diff = build_compact_diff(&original, &updated, &file_path.display().to_string());
+                let payload = json!({
+                    "ok": true,
+                    "path": file_path.display().to_string(),
+                    "dryRun": dry_run,
+                    "editsApplied": edits_applied,
+                    "replacements": replacements,
+                    "totalLinesBefore": lines_before,
+                    "totalLinesAfter": lines_after,
+                    "diff": diff,
+                });
+                let text = if diff.is_empty() { payload.to_string() } else { diff };
+                Ok::<(String, Value), EditErr>((text, payload))
+            })
+            .await
+            {
+                Ok(Ok((text, payload))) => ok_result(text, Some(payload)),
+                Ok(Err((msg, code, Some((hint, nearest))))) => json!({
+                    "content": [{ "type": "text", "text": msg }],
+                    "structuredContent": { "error": msg, "code": code, "hint": hint, "nearestLines": nearest },
+                    "isError": true
+                }),
+                Ok(Err((msg, code, None))) => error_result(msg, Some(code)),
+                Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
             }
-            let lines_after = if updated.is_empty() { 0 } else { updated.replace("\r\n", "\n").split('\n').count() };
-            let diff = build_compact_diff(&original, &updated, &file_path.display().to_string());
-            let payload = json!({
-                "ok": true,
-                "path": file_path.display().to_string(),
-                "dryRun": dry_run,
-                "editsApplied": edits_applied,
-                "replacements": replacements,
-                "totalLinesBefore": lines_before,
-                "totalLinesAfter": lines_after,
-                "diff": diff,
-            });
-            let text = if diff.is_empty() { payload.to_string() } else { diff };
-            ok_result(text, Some(payload))
         })
     }
 }
@@ -1111,22 +1531,51 @@ impl ToolHandler for ApplyPatchTool {
             if let Err(e) = ctx.auth.require_capability("ALLOW_WRITES", allow, pin, &ctx.auth_ctx) {
                 return error_result(e.message, Some(e.code));
             }
-            let Some(patch_text) = args.get("patch").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let Some(patch_text) = args.get("patch").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(ToOwned::to_owned) else {
                 return error_result("patch is required.", Some("INVALID_ARGUMENTS"));
             };
-            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            let cwd = args.get("cwd").and_then(|v| v.as_str()).map(ToOwned::to_owned);
             let dry_run = args.get("dryRun").and_then(|v| v.as_bool()).unwrap_or(false);
-            match apply_patch_operations(patch_text, cwd, dry_run, |cand, must_exist| {
-                ctx.config.resolve_allowed_path(cand, must_exist, "write")
-            }) {
-                Ok(res) => {
+            let cfg = ctx.config.clone();
+            match tokio::task::spawn_blocking(move || {
+                let res = apply_patch_operations(&patch_text, cwd.as_deref(), dry_run, |cand, must_exist| {
+                    cfg.resolve_allowed_path(cand, must_exist, "write")
+                })?;
+                if !dry_run {
+                    let idx = cfg.workspace_index();
+                    for f in &res.files {
+                        idx.notify_mutated(Path::new(&f.path));
+                        if let Some(ref dest) = f.move_to {
+                            idx.notify_mutated(Path::new(dest));
+                        }
+                    }
+                }
+                Ok::<_, String>(res)
+            })
+            .await
+            {
+                Ok(Ok(res)) => {
                     let payload = serde_json::to_value(res).unwrap_or_else(|_| json!({}));
                     ok_result(payload.to_string(), Some(payload))
                 }
-                Err(msg) => error_result(msg, Some("INVALID_ARGUMENTS")),
+                Ok(Err(msg)) => error_result(msg, Some("INVALID_ARGUMENTS")),
+                Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
             }
         })
     }
+}
+
+fn transfer_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 struct TransferFileTool;
@@ -1166,12 +1615,12 @@ impl ToolHandler for TransferFileTool {
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a> {
         Box::pin(async move {
             let pin = args.get("control_pin").and_then(|v| v.as_str());
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
-            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let Some(raw_path) = args.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(ToOwned::to_owned) else {
                 return error_result("path is required.", Some("INVALID_ARGUMENTS"));
             };
 
-            if matches!(action, "stat" | "read_chunk") {
+            if matches!(action.as_str(), "stat" | "read_chunk") {
                 if let Err(e) = ctx.auth.require_read_auth(&ctx.auth_ctx) {
                     return error_result(e.message, Some(e.code));
                 }
@@ -1182,181 +1631,173 @@ impl ToolHandler for TransferFileTool {
                 }
             }
 
-            match action {
+            let cfg = ctx.config.clone();
+            match action.as_str() {
                 "stat" => {
-                    let p = match ctx.config.resolve_allowed_path(raw_path, true, "read") {
-                        Ok(p) => p,
-                        Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-                    };
-                    let meta = match fs::metadata(&p) {
-                        Ok(m) => m,
-                        Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
-                    };
-                    let sha = if meta.is_file() && args.get("includeSha256").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        sha256_file(&p).ok()
-                    } else {
-                        None
-                    };
-                    let mut payload = json!({
-                        "ok": true,
-                        "path": p.display().to_string(),
-                        "type": if meta.is_dir() { "directory" } else if meta.is_file() { "file" } else { "other" },
-                        "size": meta.len(),
-                    });
-                    if let Some(h) = sha {
-                        payload["sha256"] = json!(h);
+                    let include_sha = args.get("includeSha256").and_then(|v| v.as_bool()).unwrap_or(false);
+                    match tokio::task::spawn_blocking(move || {
+                        let p = cfg.resolve_allowed_path(&raw_path, true, "read").map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                        let meta = fs::metadata(&p).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        let sha = if meta.is_file() && include_sha { sha256_file(&p).ok() } else { None };
+                        let mut payload = json!({
+                            "ok": true,
+                            "path": p.display().to_string(),
+                            "type": if meta.is_dir() { "directory" } else if meta.is_file() { "file" } else { "other" },
+                            "size": meta.len(),
+                        });
+                        if let Some(h) = sha {
+                            payload["sha256"] = json!(h);
+                        }
+                        Ok::<Value, (String, &'static str)>(payload)
+                    }).await {
+                        Ok(Ok(p)) => ok_result(p.to_string(), Some(p)),
+                        Ok(Err((m, c))) => error_result(m, Some(c)),
+                        Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     }
-                    ok_result(payload.to_string(), Some(payload))
                 }
                 "read_chunk" => {
-                    let p = match ctx.config.resolve_allowed_path(raw_path, true, "read") {
-                        Ok(p) => p,
-                        Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-                    };
-                    let meta = match fs::metadata(&p) {
-                        Ok(m) if m.is_file() => m,
-                        _ => return error_result("Target is not a regular file.", Some("INVALID_ARGUMENTS")),
-                    };
                     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
                     let length = args.get("length").and_then(|v| v.as_u64()).unwrap_or(MAX_TRANSFER_CHUNK_BYTES as u64).clamp(1, MAX_TRANSFER_CHUNK_BYTES as u64) as usize;
-                    let mut f = match File::open(&p) {
-                        Ok(f) => f,
-                        Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
-                    };
-                    if let Err(e) = f.seek(SeekFrom::Start(offset)) {
-                        return error_result(e.to_string(), Some("INTERNAL_ERROR"));
+                    match tokio::task::spawn_blocking(move || {
+                        let (mut f, p, meta) = cfg.open_allowed_file(&raw_path, "read").map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                        if !meta.is_file() {
+                            return Err(("Target is not a regular file.".into(), "INVALID_ARGUMENTS"));
+                        }
+                        f.seek(SeekFrom::Start(offset)).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        let mut buf = Vec::with_capacity(length);
+                        (&mut f).take(length as u64).read_to_end(&mut buf).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        let n = buf.len();
+                        let next_offset = offset + n as u64;
+                        Ok::<Value, (String, &'static str)>(json!({
+                            "ok": true,
+                            "path": p.display().to_string(),
+                            "offset": offset,
+                            "bytesRead": n,
+                            "totalSize": meta.len(),
+                            "nextOffset": next_offset,
+                            "eof": next_offset >= meta.len(),
+                            "chunkSha256": sha256_hex(&buf),
+                            "dataBase64": B64.encode(&buf),
+                        }))
+                    }).await {
+                        Ok(Ok(p)) => ok_result(p.to_string(), Some(p)),
+                        Ok(Err((m, c))) => error_result(m, Some(c)),
+                        Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     }
-                    let mut buf = vec![0u8; length];
-                    let n = match f.read(&mut buf) {
-                        Ok(n) => n,
-                        Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
-                    };
-                    buf.truncate(n);
-                    let next_offset = offset + n as u64;
-                    let payload = json!({
-                        "ok": true,
-                        "path": p.display().to_string(),
-                        "offset": offset,
-                        "bytesRead": n,
-                        "totalSize": meta.len(),
-                        "nextOffset": next_offset,
-                        "eof": next_offset >= meta.len(),
-                        "chunkSha256": sha256_hex(&buf),
-                        "dataBase64": B64.encode(&buf),
-                    });
-                    ok_result(payload.to_string(), Some(payload))
                 }
                 "write_chunk" => {
-                    let p = match ctx.config.resolve_allowed_path(raw_path, false, "write") {
-                        Ok(p) => p,
-                        Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-                    };
-                    if let Some(parent) = p.parent()
-                        && let Err(e) = fs::create_dir_all(parent)
-                    {
-                        return error_result(e.to_string(), Some("INTERNAL_ERROR"));
-                    }
                     let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
                     let truncate = args.get("truncate").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let data_b64 = args.get("dataBase64").and_then(|v| v.as_str()).unwrap_or("");
-                    let compact: String = data_b64.chars().filter(|c| !c.is_whitespace()).collect();
-                    let buf = match B64.decode(compact) {
-                        Ok(b) => b,
-                        Err(e) => return error_result(format!("Invalid dataBase64: {e}"), Some("INVALID_ARGUMENTS")),
-                    };
-                    let mut opts = OpenOptions::new();
-                    opts.create(true).write(true).read(true);
-                    if truncate {
-                        opts.truncate(true);
+                    let data_b64 = args.get("dataBase64").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    match tokio::task::spawn_blocking(move || {
+                        let p = cfg.resolve_allowed_path(&raw_path, false, "write").map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                        let compact: String = data_b64.chars().filter(|c| !c.is_whitespace()).collect();
+                        let buf = B64.decode(compact).map_err(|e| (format!("Invalid dataBase64: {e}"), "INVALID_ARGUMENTS"))?;
+                        let mut opts = OpenOptions::new();
+                        opts.create(true).write(true).read(true);
+                        if truncate {
+                            opts.truncate(true);
+                        }
+                        let mut f = match opts.open(&p) {
+                            Ok(f) => f,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                                if let Some(parent) = p.parent() {
+                                    fs::create_dir_all(parent).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                                }
+                                opts.open(&p).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?
+                            }
+                            Err(e) => return Err((e.to_string(), "INTERNAL_ERROR")),
+                        };
+                        f.seek(SeekFrom::Start(offset)).and_then(|_| f.write_all(&buf)).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        drop(f);
+                        let total_size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        cfg.workspace_index().notify_mutated(&p);
+                        Ok::<Value, (String, &'static str)>(json!({
+                            "ok": true,
+                            "path": p.display().to_string(),
+                            "offset": offset,
+                            "bytesWritten": buf.len(),
+                            "totalSize": total_size,
+                            "chunkSha256": sha256_hex(&buf),
+                            "fileSha256": sha256_file(&p).ok(),
+                        }))
+                    }).await {
+                        Ok(Ok(p)) => ok_result(p.to_string(), Some(p)),
+                        Ok(Err((m, c))) => error_result(m, Some(c)),
+                        Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     }
-                    let mut f = match opts.open(&p) {
-                        Ok(f) => f,
-                        Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
-                    };
-                    if let Err(e) = f.seek(SeekFrom::Start(offset)).and_then(|_| f.write_all(&buf)) {
-                        return error_result(e.to_string(), Some("INTERNAL_ERROR"));
-                    }
-                    let total_size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    let payload = json!({
-                        "ok": true,
-                        "path": p.display().to_string(),
-                        "offset": offset,
-                        "bytesWritten": buf.len(),
-                        "totalSize": total_size,
-                        "chunkSha256": sha256_hex(&buf),
-                        "fileSha256": sha256_file(&p).ok(),
-                    });
-                    ok_result(payload.to_string(), Some(payload))
                 }
                 "copy" | "move" => {
-                    let Some(dest_raw) = args.get("destination").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    let Some(dest_raw) = args.get("destination").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(ToOwned::to_owned) else {
                         return error_result("destination is required.", Some("INVALID_ARGUMENTS"));
                     };
-                    let src = match ctx.config.resolve_allowed_path(raw_path, true, if action == "copy" { "read" } else { "write" }) {
-                        Ok(p) => p,
-                        Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-                    };
-                    let dest = match ctx.config.resolve_allowed_path(dest_raw, false, "write") {
-                        Ok(p) => p,
-                        Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-                    };
                     let overwrite = args.get("overwrite").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if dest.exists() && !overwrite {
-                        return error_result("Destination already exists; set overwrite: true to replace.", Some("INVALID_ARGUMENTS"));
+                    match tokio::task::spawn_blocking(move || {
+                        let src = cfg.resolve_allowed_path(&raw_path, true, if action == "copy" { "read" } else { "write" }).map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                        let dest = cfg.resolve_allowed_path(&dest_raw, false, "write").map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                        if dest.exists() && !overwrite {
+                            return Err(("Destination already exists; set overwrite: true to replace.".into(), "INVALID_ARGUMENTS"));
+                        }
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let res = if action == "copy" {
+                            fs::copy(&src, &dest).map(|_| ())
+                        } else if fs::rename(&src, &dest).is_ok() {
+                            Ok(())
+                        } else {
+                            fs::copy(&src, &dest).and_then(|_| fs::remove_file(&src))
+                        };
+                        res.map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        if action == "move" {
+                            cfg.workspace_index().notify_mutated(&src);
+                        }
+                        cfg.workspace_index().notify_mutated(&dest);
+                        Ok::<Value, (String, &'static str)>(json!({
+                            "ok": true,
+                            "action": action,
+                            "source": src.display().to_string(),
+                            "destination": dest.display().to_string(),
+                            "sha256": if dest.is_file() { sha256_file(&dest).ok() } else { None },
+                        }))
+                    }).await {
+                        Ok(Ok(p)) => ok_result(p.to_string(), Some(p)),
+                        Ok(Err((m, c))) => error_result(m, Some(c)),
+                        Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     }
-                    if let Some(parent) = dest.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    let res = if action == "copy" {
-                        fs::copy(&src, &dest).map(|_| ())
-                    } else if fs::rename(&src, &dest).is_ok() {
-                        Ok(())
-                    } else {
-                        fs::copy(&src, &dest).and_then(|_| fs::remove_file(&src))
-                    };
-                    if let Err(e) = res {
-                        return error_result(e.to_string(), Some("INTERNAL_ERROR"));
-                    }
-                    let payload = json!({
-                        "ok": true,
-                        "action": action,
-                        "source": src.display().to_string(),
-                        "destination": dest.display().to_string(),
-                        "sha256": if dest.is_file() { sha256_file(&dest).ok() } else { None },
-                    });
-                    ok_result(payload.to_string(), Some(payload))
                 }
                 "delete" => {
-                    let p = match ctx.config.resolve_allowed_path(raw_path, true, "write") {
-                        Ok(p) => p,
-                        Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-                    };
-                    if is_protected_root_or_home(&p) {
-                        return error_result("Refusing to delete protected root or home directory.", Some("PATH_DENIED"));
-                    }
                     let recursive = args.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let res = if p.is_dir() {
-                        if recursive { fs::remove_dir_all(&p) } else { fs::remove_dir(&p) }
-                    } else {
-                        fs::remove_file(&p)
-                    };
-                    if let Err(e) = res {
-                        return error_result(e.to_string(), Some("INTERNAL_ERROR"));
+                    match tokio::task::spawn_blocking(move || {
+                        let p = cfg.resolve_allowed_path(&raw_path, true, "write").map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                        if is_protected_root_or_home(&p) {
+                            return Err(("Refusing to delete protected root or home directory.".into(), "PATH_DENIED"));
+                        }
+                        let res = if p.is_dir() {
+                            if recursive { fs::remove_dir_all(&p) } else { fs::remove_dir(&p) }
+                        } else {
+                            fs::remove_file(&p)
+                        };
+                        res.map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        cfg.workspace_index().notify_mutated(&p);
+                        Ok::<Value, (String, &'static str)>(json!({ "ok": true, "deleted": p.display().to_string() }))
+                    }).await {
+                        Ok(Ok(p)) => ok_result(p.to_string(), Some(p)),
+                        Ok(Err((m, c))) => error_result(m, Some(c)),
+                        Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     }
-                    let payload = json!({ "ok": true, "deleted": p.display().to_string() });
-                    ok_result(payload.to_string(), Some(payload))
                 }
                 "download_url" => {
                     let Some(url_str) = args.get("url").and_then(|v| v.as_str()).filter(|s| s.starts_with("http://") || s.starts_with("https://")) else {
                         return error_result("Valid http(s) url is required.", Some("INVALID_ARGUMENTS"));
                     };
-                    let dest = match ctx.config.resolve_allowed_path(raw_path, false, "write") {
+                    let dest = match cfg.resolve_allowed_path(&raw_path, false, "write") {
                         Ok(p) => p,
                         Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
                     };
-                    let client = match reqwest::Client::builder().timeout(Duration::from_secs(60)).build() {
+                    let client = match transfer_http_client() {
                         Ok(c) => c,
-                        Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
+                        Err(e) => return error_result(e, Some("INTERNAL_ERROR")),
                     };
                     let resp = match client.get(url_str).send().await {
                         Ok(r) if r.status().is_success() => r,
@@ -1371,49 +1812,67 @@ impl ToolHandler for TransferFileTool {
                         Ok(_) => return error_result("Remote file exceeds 64 MiB download limit.", Some("INVALID_ARGUMENTS")),
                         Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     };
-                    if let Some(parent) = dest.parent() {
-                        let _ = fs::create_dir_all(parent);
+                    let sha = sha256_hex(&bytes);
+                    let len = bytes.len();
+                    let cfg_bg = cfg.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        if let Some(parent) = dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+                        cfg_bg.workspace_index().notify_mutated(&dest);
+                        Ok::<String, String>(dest.display().to_string())
+                    }).await {
+                        Ok(Ok(path_str)) => {
+                            let payload = json!({
+                                "ok": true,
+                                "path": path_str,
+                                "bytesWritten": len,
+                                "sha256": sha,
+                            });
+                            ok_result(payload.to_string(), Some(payload))
+                        }
+                        Ok(Err(e)) => error_result(e, Some("INTERNAL_ERROR")),
+                        Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     }
-                    if let Err(e) = fs::write(&dest, &bytes) {
-                        return error_result(e.to_string(), Some("INTERNAL_ERROR"));
-                    }
-                    let payload = json!({
-                        "ok": true,
-                        "path": dest.display().to_string(),
-                        "bytesWritten": bytes.len(),
-                        "sha256": sha256_hex(&bytes),
-                    });
-                    ok_result(payload.to_string(), Some(payload))
                 }
                 "upload_url" => {
-                    let Some(url_str) = args.get("url").and_then(|v| v.as_str()).filter(|s| s.starts_with("http://") || s.starts_with("https://")) else {
+                    let Some(url_str) = args.get("url").and_then(|v| v.as_str()).filter(|s| s.starts_with("http://") || s.starts_with("https://")).map(ToOwned::to_owned) else {
                         return error_result("Valid http(s) url is required.", Some("INVALID_ARGUMENTS"));
                     };
-                    let src = match ctx.config.resolve_allowed_path(raw_path, true, "read") {
-                        Ok(p) => p,
-                        Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-                    };
-                    let bytes = match fs::read(&src) {
-                        Ok(b) if b.len() as u64 <= MAX_URL_TRANSFER_BYTES => b,
-                        Ok(_) => return error_result("Local file exceeds 64 MiB upload limit.", Some("INVALID_ARGUMENTS")),
+                    let cfg_bg = cfg.clone();
+                    let loaded = tokio::task::spawn_blocking(move || {
+                        let (mut f, src, meta) = cfg_bg.open_allowed_file(&raw_path, "read").map_err(|e| (e.to_string(), "PATH_DENIED"))?;
+                        if meta.len() > MAX_URL_TRANSFER_BYTES {
+                            return Err(("Local file exceeds 64 MiB upload limit.".into(), "INVALID_ARGUMENTS"));
+                        }
+                        let mut bytes = Vec::with_capacity(meta.len() as usize);
+                        f.read_to_end(&mut bytes).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+                        let sha = sha256_hex(&bytes);
+                        Ok::<(String, Vec<u8>, String), (String, &'static str)>((src.display().to_string(), bytes, sha))
+                    }).await;
+                    let (src_str, bytes, sha) = match loaded {
+                        Ok(Ok(t)) => t,
+                        Ok(Err((m, c))) => return error_result(m, Some(c)),
                         Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     };
-                    let client = match reqwest::Client::builder().timeout(Duration::from_secs(60)).build() {
+                    let len = bytes.len();
+                    let client = match transfer_http_client() {
                         Ok(c) => c,
-                        Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
+                        Err(e) => return error_result(e, Some("INTERNAL_ERROR")),
                     };
                     let method = args.get("method").and_then(|v| v.as_str()).unwrap_or("PUT");
-                    let req = if method == "POST" { client.post(url_str) } else { client.put(url_str) };
-                    let resp = match req.body(bytes.clone()).send().await {
+                    let req = if method == "POST" { client.post(&url_str) } else { client.put(&url_str) };
+                    let resp = match req.body(bytes).send().await {
                         Ok(r) => r,
                         Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
                     };
                     let payload = json!({
                         "ok": resp.status().is_success(),
                         "status": resp.status().as_u16(),
-                        "path": src.display().to_string(),
-                        "bytesUploaded": bytes.len(),
-                        "sha256": sha256_hex(&bytes),
+                        "path": src_str,
+                        "bytesUploaded": len,
+                        "sha256": sha,
                     });
                     ok_result(payload.to_string(), Some(payload))
                 }

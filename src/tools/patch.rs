@@ -245,6 +245,11 @@ fn strip_diff_prefix(raw: &str) -> String {
     clean.to_string()
 }
 
+fn unified_hunk_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$").unwrap())
+}
+
 fn parse_unified_diff(patch_text: &str) -> Result<ParsedPatch, String> {
     let lines: Vec<String> = normalize_newlines(patch_text)
         .split('\n')
@@ -252,7 +257,7 @@ fn parse_unified_diff(patch_text: &str) -> Result<ParsedPatch, String> {
         .collect();
     let mut ops = Vec::new();
     let mut i = 0usize;
-    let hunk_re = regex::Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$").unwrap();
+    let hunk_re = unified_hunk_re();
 
     while i < lines.len() {
         if lines[i].starts_with("diff --git ") || !lines[i].starts_with("--- ") {
@@ -383,7 +388,44 @@ fn apply_hunks(original: &[String], hunks: &[Hunk], display: &str) -> Result<(Ve
             .or_else(|| find_sequence(&lines, &h.old_lines, search_start, true, h.is_eof))
             .ok_or_else(|| {
                 let preview = h.old_lines.iter().take(3).cloned().collect::<Vec<_>>().join(" | ");
-                format!("Failed to match hunk #{} in \"{display}\". Expected: {preview}", idx + 1)
+                let anchor = h
+                    .old_lines
+                    .iter()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let nearest = if !anchor.is_empty() {
+                    lines
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| {
+                            let lt = l.trim().to_ascii_lowercase();
+                            if lt.is_empty() {
+                                return None;
+                            }
+                            let score: usize = if lt == anchor {
+                                1000
+                            } else if lt.contains(&anchor) || anchor.contains(&lt) {
+                                500
+                            } else {
+                                anchor
+                                    .split_whitespace()
+                                    .filter(|tok| tok.len() >= 2 && lt.contains(tok))
+                                    .count()
+                                    * 20
+                            };
+                            (score > 0).then_some((score, i + 1, l.trim()))
+                        })
+                        .max_by_key(|(s, _, _)| *s)
+                        .map(|(_, ln, txt)| {
+                            let short: String = txt.chars().take(120).collect();
+                            format!(" Nearest match at line {ln}: \"{short}\"")
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                format!("Failed to match hunk #{} in \"{display}\". Expected: {preview}{nearest}", idx + 1)
             })?;
 
         lines.splice(match_idx..match_idx + h.old_lines.len(), h.new_lines.clone());

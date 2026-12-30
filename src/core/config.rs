@@ -126,6 +126,8 @@ pub struct ConfigState {
     pub default_shell: String,
     pub allowed_roots: Vec<PathBuf>,
     pub allowed_roots_real_norm: Vec<String>,
+    pub loopback_hosts: [String; 3],
+    pub loopback_origins: [String; 3],
     pub allow_writes: bool,
     pub allow_shell: bool,
     pub allow_unsafe_shell: bool,
@@ -210,6 +212,9 @@ pub struct RuntimeConfig {
     last_check_ms: Arc<AtomicU64>,
     runtime_relax_override: Arc<RwLock<Option<bool>>>,
     guide_cache: Arc<RwLock<Option<GuideCache>>>,
+    workspace_index: Arc<crate::core::workspace_index::WorkspaceIndex>,
+    shell_pool: Arc<crate::core::shell_pool::ShellPool>,
+    job_manager: Arc<crate::core::shell_pool::BackgroundJobManager>,
     rotation_tx: broadcast::Sender<SecretRotationEvent>,
 }
 
@@ -358,6 +363,8 @@ impl RuntimeConfig {
             ),
             allowed_roots,
             allowed_roots_real_norm: Vec::new(),
+            loopback_hosts: [String::new(), String::new(), String::new()],
+            loopback_origins: [String::new(), String::new(), String::new()],
             allow_writes: parse_flag(merged.get("ALLOW_WRITES")),
             allow_shell: parse_flag(merged.get("ALLOW_SHELL")),
             allow_unsafe_shell: parse_flag(merged.get("ALLOW_UNSAFE_SHELL")),
@@ -418,6 +425,13 @@ impl RuntimeConfig {
             last_check_ms: Arc::new(AtomicU64::new(0)),
             runtime_relax_override: Arc::new(RwLock::new(None)),
             guide_cache: Arc::new(RwLock::new(None)),
+            workspace_index: Arc::new(crate::core::workspace_index::WorkspaceIndex::from_budget_mb_str(
+                merged.get("HOSTMCP_INDEX_BUDGET_MB").map(String::as_str),
+            )),
+            shell_pool: Arc::new(crate::core::shell_pool::ShellPool::from_env_str(
+                merged.get("HOSTMCP_SHELL_POOL").map(String::as_str),
+            )),
+            job_manager: Arc::new(crate::core::shell_pool::BackgroundJobManager::new()),
             rotation_tx,
         }
     }
@@ -428,6 +442,18 @@ impl RuntimeConfig {
 
     pub fn base_env(&self) -> &BTreeMap<String, String> {
         &self.base_env
+    }
+
+    pub fn workspace_index(&self) -> &Arc<crate::core::workspace_index::WorkspaceIndex> {
+        &self.workspace_index
+    }
+
+    pub fn shell_pool(&self) -> &Arc<crate::core::shell_pool::ShellPool> {
+        &self.shell_pool
+    }
+
+    pub fn job_manager(&self) -> &Arc<crate::core::shell_pool::BackgroundJobManager> {
+        &self.job_manager
     }
 
     pub fn subscribe_secret_rotation(&self) -> broadcast::Receiver<SecretRotationEvent> {
@@ -444,6 +470,7 @@ impl RuntimeConfig {
         let mut guard = self.state.write().expect("config lock poisoned");
         let mut next = (**guard).clone();
         next.port = port;
+        recompute_loopback_tables(&mut next);
         next.connection_mode = connection_mode;
         next.public_mcp_url = public_mcp_url;
         next.quick_tunnel =
@@ -636,6 +663,80 @@ impl RuntimeConfig {
             Self::assert_public_path_lexical(&st, &real_candidate)?;
         }
         Ok(())
+    }
+
+    pub fn open_allowed_file(
+        &self,
+        input_path: &str,
+        access_mode: &str,
+    ) -> Result<(fs::File, PathBuf, fs::Metadata), ConfigError> {
+        let st = self.snapshot();
+        let raw = if input_path.trim().is_empty() {
+            "."
+        } else {
+            input_path
+        };
+        let normalized = normalize_wsl_path_for_host(&expand_home(raw), &st.allowed_roots);
+        let candidate = resolve_against(&st.cwd, &normalized);
+        Self::assert_public_path_lexical(&st, &candidate)?;
+
+        #[cfg(windows)]
+        let (file, final_path) = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN,
+            };
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&candidate)?;
+            let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            let mut buf = [0u16; 512];
+            let needed = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0) };
+            let real = if needed == 0 {
+                strip_windows_verbatim_prefix(fs::canonicalize(&candidate)?)
+            } else if (needed as usize) < buf.len() {
+                strip_windows_verbatim_prefix(PathBuf::from(String::from_utf16_lossy(&buf[..needed as usize])))
+            } else {
+                let mut big = vec![0u16; needed as usize + 2];
+                let n2 = unsafe { GetFinalPathNameByHandleW(handle, big.as_mut_ptr(), big.len() as u32, 0) };
+                if n2 > 0 && (n2 as usize) < big.len() {
+                    strip_windows_verbatim_prefix(PathBuf::from(String::from_utf16_lossy(&big[..n2 as usize])))
+                } else {
+                    strip_windows_verbatim_prefix(fs::canonicalize(&candidate)?)
+                }
+            };
+            (file, real)
+        };
+
+        #[cfg(not(windows))]
+        let (file, final_path) = {
+            let file = fs::File::open(&candidate)?;
+            let real = strip_windows_verbatim_prefix(fs::canonicalize(&candidate)?);
+            (file, real)
+        };
+
+        if final_path != candidate {
+            Self::assert_public_path_lexical(&st, &final_path)?;
+        }
+        let final_norm = normalize_path_key(&final_path);
+        if access_mode == "read"
+            && let Some(ref guide_norm) = st.guide_file_real_norm
+            && final_norm == *guide_norm
+        {
+            let meta = file.metadata()?;
+            return Ok((file, final_path, meta));
+        }
+        let inside = st
+            .allowed_roots_real_norm
+            .iter()
+            .any(|root_norm| is_norm_path_inside(root_norm, &final_norm));
+        if !inside {
+            return Err(ConfigError::OutsideRoots(final_path.display().to_string()));
+        }
+        let meta = file.metadata()?;
+        Ok((file, final_path, meta))
     }
 
     pub fn resolve_allowed_path(
@@ -1001,7 +1102,7 @@ fn cached_home_dir() -> Option<&'static Path> {
     HOME.get_or_init(dirs::home_dir).as_deref()
 }
 
-fn normalize_path_key(path: &Path) -> String {
+pub fn normalize_path_key(path: &Path) -> String {
     let norm = strip_windows_verbatim_prefix(normalize_lexical(path));
     let mut s = norm.to_string_lossy().replace('\\', "/");
     while s.len() > 1 && s.ends_with('/') {
@@ -1013,7 +1114,7 @@ fn normalize_path_key(path: &Path) -> String {
     s
 }
 
-fn is_norm_path_inside(root_norm: &str, cand_norm: &str) -> bool {
+pub fn is_norm_path_inside(root_norm: &str, cand_norm: &str) -> bool {
     if root_norm == "/" {
         return cand_norm.starts_with('/');
     }
@@ -1022,7 +1123,88 @@ fn is_norm_path_inside(root_norm: &str, cand_norm: &str) -> bool {
             && cand_norm.as_bytes().get(root_norm.len()) == Some(&b'/'))
 }
 
+pub fn root_needs_full_lexical_check(st: &ConfigState, root: &Path) -> (bool, bool) {
+    let root_norm = normalize_path_key(root);
+    let initial_in_browser = root_norm
+        .split('/')
+        .any(|seg| BROWSER_DIR_MARKERS.iter().any(|m| seg.eq_ignore_ascii_case(m)));
+    let env_inside = is_norm_path_inside(&root_norm, &st.env_file_norm)
+        || is_norm_path_inside(&root_norm, &st.env_file_real_norm);
+    let home_overlap = st.home_dir_norm.as_deref().is_some_and(|h| {
+        SENSITIVE_HOME_PREFIXES.iter().any(|p| {
+            let full = format!("{h}/{p}");
+            is_norm_path_inside(&root_norm, &full) || is_norm_path_inside(&full, &root_norm)
+        })
+    });
+    (initial_in_browser, env_inside || home_overlap)
+}
+
+pub fn assert_public_child_name(
+    st: &ConfigState,
+    name: &str,
+    is_dir: bool,
+    in_browser_dir: bool,
+    _check_env_or_home: bool,
+) -> (Result<(), ConfigError>, bool) {
+    if name.eq_ignore_ascii_case(".env")
+        || (name.len() > 5 && name[..5].eq_ignore_ascii_case(".env."))
+        || name.eq_ignore_ascii_case(".hostmcp-audit")
+        || name.eq_ignore_ascii_case(".hostmcp-artifacts")
+        || name.eq_ignore_ascii_case(".hostmcp-logs")
+    {
+        return (Err(ConfigError::PrivateRuntimePath), in_browser_dir);
+    }
+    let next_browser = in_browser_dir
+        || (is_dir && BROWSER_DIR_MARKERS.iter().any(|m| name.eq_ignore_ascii_case(m)));
+    if st.is_read_only_mode() || st.sensitive_path_guard {
+        if SENSITIVE_DIR_SEGMENTS.iter().any(|m| name.eq_ignore_ascii_case(m)) {
+            return (Err(ConfigError::SensitivePath), next_browser);
+        }
+        if !is_dir {
+            if SENSITIVE_FILENAMES.iter().any(|m| name.eq_ignore_ascii_case(m)) {
+                return (Err(ConfigError::SensitivePath), next_browser);
+            }
+            if let Some(dot) = name.rfind('.')
+                && dot > 0
+                && SENSITIVE_EXTENSIONS.iter().any(|ext| name[dot..].eq_ignore_ascii_case(ext))
+            {
+                return (Err(ConfigError::SensitivePath), next_browser);
+            }
+            if in_browser_dir
+                && BROWSER_CREDENTIAL_FILES.iter().any(|m| name.eq_ignore_ascii_case(m))
+            {
+                return (Err(ConfigError::SensitivePath), next_browser);
+            }
+        }
+    }
+    (Ok(()), next_browser)
+}
+
+fn recompute_loopback_tables(st: &mut ConfigState) {
+    let hosts = ["127.0.0.1", "localhost", "[::1]"];
+    if st.port == 80 {
+        st.loopback_hosts = [hosts[0].into(), hosts[1].into(), hosts[2].into()];
+        st.loopback_origins = [
+            "http://127.0.0.1".into(),
+            "http://localhost".into(),
+            "http://[::1]".into(),
+        ];
+    } else {
+        st.loopback_hosts = [
+            format!("127.0.0.1:{}", st.port),
+            format!("localhost:{}", st.port),
+            format!("[::1]:{}", st.port),
+        ];
+        st.loopback_origins = [
+            format!("http://127.0.0.1:{}", st.port),
+            format!("http://localhost:{}", st.port),
+            format!("http://[::1]:{}", st.port),
+        ];
+    }
+}
+
 fn recompute_cached_paths(st: &mut ConfigState) {
+    recompute_loopback_tables(st);
     st.env_file_norm = normalize_path_key(&st.env_file_path);
     st.env_file_real_norm = normalize_path_key(&canonicalize_existing_prefix(&st.env_file_path));
     st.guide_file_real_norm = if !st.guide_file_path.as_os_str().is_empty() {

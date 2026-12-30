@@ -293,3 +293,249 @@ async fn search_files_falls_back_to_rust_walk_when_everything_returns_empty() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn phase4_open_guard_freshness_watcher_and_batch_budget() {
+    let (reg, cfg, _proxy, dir) = setup_registry(&[]);
+    let ctx = owner_ctx();
+
+    // Directory target fails with INVALID_ARGUMENTS after handle containment check.
+    std::fs::create_dir_all(dir.join("subdir")).unwrap();
+    let dir_read = reg.call_tool("read_file", json!({ "path": "subdir" }), &ctx).await;
+    assert_eq!(dir_read["isError"], true);
+    assert_eq!(dir_read["structuredContent"]["code"], "INVALID_ARGUMENTS");
+
+    // Sensitive .env is rejected by open_allowed_file.
+    std::fs::write(dir.join(".env"), "SECRET_KEY=topsecret\n").unwrap();
+    let env_read = reg.call_tool("read_file", json!({ "path": ".env" }), &ctx).await;
+    assert_eq!(env_read["isError"], true);
+    assert_eq!(env_read["structuredContent"]["code"], "PATH_DENIED");
+
+    // Symlink escaping outside root is rejected by open_allowed_file (when OS permits symlink creation).
+    let outside_dir = std::env::temp_dir().join(format!("hostmcp-outside-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_file = outside_dir.join("escape.txt");
+    std::fs::write(&outside_file, "secret").unwrap();
+    let link_path = dir.join("escape_link.txt");
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&outside_file, &link_path).is_ok();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&outside_file, &link_path).is_ok();
+    if linked {
+        let esc = reg.call_tool("read_file", json!({ "path": "escape_link.txt" }), &ctx).await;
+        assert_eq!(esc["isError"], true);
+        assert_eq!(esc["structuredContent"]["code"], "PATH_DENIED");
+    }
+
+    // Seed workspace and warm both metadata + trigram index.
+    let w1 = reg.call_tool("write_file", json!({ "path": "note.txt", "content": "alpha_token_1\n" }), &ctx).await;
+    assert_ne!(w1["isError"], true);
+    let cold_name = reg.call_tool("search_files", json!({ "pattern": "note.txt", "extensions": ["txt"] }), &ctx).await;
+    assert_eq!(cold_name["structuredContent"]["backend"], "rust-walk");
+    assert_eq!(cold_name["structuredContent"]["indexHit"], false);
+    assert_eq!(cold_name["structuredContent"]["count"], 1);
+    let warm_name = reg.call_tool("search_files", json!({ "pattern": "note.txt", "extensions": ["txt"] }), &ctx).await;
+    assert_eq!(warm_name["structuredContent"]["backend"], "rust-walk");
+    assert_eq!(warm_name["structuredContent"]["indexHit"], true);
+    let _cold_content = reg.call_tool("search_files", json!({ "content": "alpha_token_1" }), &ctx).await;
+    let warm_content = reg.call_tool("search_files", json!({ "content": "alpha_token_1" }), &ctx).await;
+    assert_eq!(warm_content["structuredContent"]["indexHit"], true);
+    assert_eq!(warm_content["structuredContent"]["count"], 1);
+
+    // Read-your-writes 0ms freshness after write_file / edit_file / apply_patch.
+    let _ = reg.call_tool("write_file", json!({ "path": "ry_w.txt", "content": "ryw_v1_unique\n" }), &ctx).await;
+    let s1 = reg.call_tool("search_files", json!({ "content": "ryw_v1_unique" }), &ctx).await;
+    assert_eq!(s1["structuredContent"]["count"], 1);
+
+    let _ = reg.call_tool("edit_file", json!({ "path": "ry_w.txt", "old_string": "ryw_v1_unique", "new_string": "ryw_v2_edited" }), &ctx).await;
+    let s2 = reg.call_tool("search_files", json!({ "content": "ryw_v2_edited" }), &ctx).await;
+    assert_eq!(s2["structuredContent"]["count"], 1);
+
+    let patch = "*** Begin Patch\n*** Update File: ry_w.txt\n@@\n-ryw_v2_edited\n+ryw_v3_patched\n*** End Patch\n";
+    let p = reg.call_tool("apply_patch", json!({ "patch": patch }), &ctx).await;
+    assert_eq!(p["structuredContent"]["ok"], true);
+    let s3 = reg.call_tool("search_files", json!({ "content": "ryw_v3_patched" }), &ctx).await;
+    assert_eq!(s3["structuredContent"]["count"], 1);
+
+    // External FS write becomes visible via Windows watcher within <= 250ms.
+    #[cfg(windows)]
+    {
+        std::fs::write(dir.join("ext_watch.txt"), "external_watcher_ping\n").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let mut found = false;
+        while std::time::Instant::now() < deadline {
+            let sw = reg.call_tool("search_files", json!({ "content": "external_watcher_ping" }), &ctx).await;
+            if sw["structuredContent"]["count"] == 1 {
+                found = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(found, "external write was not indexed within 250ms");
+    }
+
+    // Batch 20 read_file hitting MAX_BATCH_READ_RESPONSE_BYTES preserves valid UTF-8 and stays under cap.
+    let mut paths = Vec::new();
+    let chunk = "汉a".repeat(20_000); // ~80 KB UTF-8 per file -> 20 files = ~1.6 MB raw (> budget)
+    for i in 0..20 {
+        let name = format!("batch_{i}.txt");
+        std::fs::write(dir.join(&name), &chunk).unwrap();
+        paths.push(name);
+    }
+    let br = reg.call_tool("read_file", json!({ "paths": paths }), &ctx).await;
+    let limit = br["structuredContent"]["responseLimitBytes"].as_u64().unwrap() as usize;
+    let encoded_len = serde_json::to_vec(&br).unwrap().len();
+    assert!(encoded_len <= limit, "batch response {encoded_len} exceeded limit {limit}");
+    let results = br["structuredContent"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 20);
+    assert!(results.iter().any(|it| it.get("limitedByBatchBudget").and_then(|v| v.as_bool()) == Some(true)
+        || it.get("code").and_then(|v| v.as_str()) == Some("BATCH_LIMIT")));
+    drop(cfg);
+
+    let _ = std::fs::remove_dir_all(&outside_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn phase5_agent_ux_ranges_hints_search_jobs_and_shell_pool() {
+    let (reg, _cfg, _proxy, dir) = setup_registry(&[("ALLOW_UNSAFE_SHELL", "1")]);
+    let ctx = owner_ctx();
+
+    // Multi-range read_file & mixed object paths[]
+    let sample = (1..=10).map(|i| format!("line_{i}")).collect::<Vec<_>>().join("\n") + "\n";
+    std::fs::write(dir.join("multi.txt"), &sample).unwrap();
+    let mr = reg.call_tool("read_file", json!({ "path": "multi.txt", "ranges": [[1, 2], [9, 10]], "withLineNumbers": true }), &ctx).await;
+    assert_ne!(mr["isError"], true);
+    let mr_txt = mr["content"][0]["text"].as_str().unwrap();
+    assert!(mr_txt.contains("1: line_1"));
+    assert!(mr_txt.contains("10: line_10"));
+    assert!(!mr_txt.contains("line_5"));
+    assert_eq!(mr["structuredContent"]["ranges"].as_array().unwrap().len(), 2);
+
+    std::fs::write(dir.join("other.txt"), "a\nb\nc\nd\n").unwrap();
+    let obj_batch = reg.call_tool("read_file", json!({
+        "paths": [
+            "other.txt",
+            { "path": "multi.txt", "startLine": 4, "endLine": 5, "withLineNumbers": true }
+        ]
+    }), &ctx).await;
+    assert_ne!(obj_batch["isError"], true);
+    let br = obj_batch["structuredContent"]["results"].as_array().unwrap();
+    assert_eq!(br[0]["ok"], true);
+    assert!(br[1]["file"]["content"].as_str().unwrap().contains("4: line_4"));
+
+    // edit_file NOT_FOUND returns nearest lines + EOL mismatch hint
+    std::fs::write(dir.join("crlf.txt"), "alpha\r\n  beta_value = 123\r\ngamma\r\n").unwrap();
+    let ef = reg.call_tool("edit_file", json!({
+        "path": "crlf.txt",
+        "old_string": "alpha\n\tbeta_value = 999",
+        "new_string": "ok"
+    }), &ctx).await;
+    assert_eq!(ef["isError"], true);
+    assert_eq!(ef["structuredContent"]["code"], "NOT_FOUND");
+    assert!(ef["structuredContent"]["hint"].as_str().unwrap().contains("EOL mismatch"));
+    assert!(!ef["structuredContent"]["nearestLines"].as_array().unwrap().is_empty());
+
+    // apply_patch miss includes nearest line preview
+    let bad_p = "*** Begin Patch\n*** Update File: multi.txt\n@@\n-line_5_typo\n+fixed\n*** End Patch\n";
+    let pr = reg.call_tool("apply_patch", json!({ "patch": bad_p }), &ctx).await;
+    assert_eq!(pr["isError"], true);
+    assert!(pr["content"][0]["text"].as_str().unwrap().contains("Nearest match at line 5"));
+
+    // search_files contextLines, outputMode (files_only & count), and respectGitignore
+    std::fs::write(dir.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+    std::fs::create_dir_all(dir.join("ignored_dir")).unwrap();
+    std::fs::write(dir.join("ignored_dir/secret.txt"), "hit_needle\n").unwrap();
+    std::fs::write(dir.join("skip.log"), "hit_needle\n").unwrap();
+    std::fs::write(dir.join("src_hit.txt"), "before_1\nhit_needle line one\nafter_1\nmiddle\nhit_needle line two\n").unwrap();
+
+    let s_ctx = reg.call_tool("search_files", json!({ "content": "hit_needle", "contextLines": 1 }), &ctx).await;
+    assert_eq!(s_ctx["structuredContent"]["count"], 1);
+    let m0 = &s_ctx["structuredContent"]["results"][0]["matches"][0];
+    assert_eq!(m0["before"][0], "before_1");
+    assert_eq!(m0["after"][0], "after_1");
+
+    let s_fo = reg.call_tool("search_files", json!({ "content": "hit_needle", "outputMode": "files_only" }), &ctx).await;
+    assert_eq!(s_fo["structuredContent"]["count"], 1);
+    assert!(s_fo["structuredContent"]["results"][0].get("matches").is_none());
+
+    let s_cnt = reg.call_tool("search_files", json!({ "content": "hit_needle", "outputMode": "count" }), &ctx).await;
+    assert_eq!(s_cnt["structuredContent"]["results"][0]["matchCount"], 2);
+
+    let s_nogi = reg.call_tool("search_files", json!({ "content": "hit_needle", "respectGitignore": false }), &ctx).await;
+    assert_eq!(s_nogi["structuredContent"]["count"], 3);
+
+    // Background job lifecycle via run_shell keep_background + jobAction
+    let bg_cmd = if cfg!(windows) { "Write-Output bg_ok" } else { "echo bg_ok" };
+    let started = reg.call_tool("run_shell", json!({ "command": bg_cmd, "keep_background": true }), &ctx).await;
+    assert_eq!(started["structuredContent"]["ok"], true);
+    let job_id = started["structuredContent"]["jobId"].as_str().unwrap().to_string();
+    assert_eq!(started["structuredContent"]["running"], true);
+    let mut done = false;
+    for _ in 0..40 {
+        let st = reg.call_tool("run_shell", json!({ "jobAction": "status", "jobId": job_id }), &ctx).await;
+        if st["structuredContent"]["running"] == false {
+            done = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(done, "background job did not finish");
+    let out = reg.call_tool("run_shell", json!({ "jobAction": "output", "jobId": job_id }), &ctx).await;
+    assert!(out["structuredContent"]["stdout"].as_str().unwrap().contains("bg_ok"));
+    let listed = reg.call_tool("run_shell", json!({ "jobAction": "list" }), &ctx).await;
+    assert!(listed["structuredContent"]["count"].as_u64().unwrap() >= 1);
+
+    // Pooled shell 5x sequential isolation (exitCode, stderr, cwd reset, pooled flag)
+    let sub_a = dir.join("cwd_a");
+    let sub_b = dir.join("cwd_b");
+    std::fs::create_dir_all(&sub_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+    for i in 0..5 {
+        let cwd_pick = if i % 2 == 0 { &sub_a } else { &sub_b };
+        let script = if cfg!(windows) {
+            format!("$x={i}; Write-Output \"out_${{x}}:$((Get-Location).Path)\"")
+        } else {
+            format!("x={i}; echo \"out_${{x}}:$(pwd)\"")
+        };
+        let r = reg.call_tool("run_shell", json!({ "command": script, "cwd": cwd_pick.display().to_string() }), &ctx).await;
+        assert_ne!(r["isError"], true, "pooled run {i} failed: {r}");
+        assert_eq!(r["structuredContent"]["pooled"], true);
+        assert_eq!(r["structuredContent"]["exitCode"], 0);
+        let stdout = r["structuredContent"]["stdout"].as_str().unwrap();
+        assert!(stdout.contains(&format!("out_{i}:")), "unexpected stdout: {stdout}");
+        let expected_leaf = if i % 2 == 0 { "cwd_a" } else { "cwd_b" };
+        assert!(stdout.contains(expected_leaf), "cwd leak in run {i}: {stdout}");
+    }
+    // Error & stderr isolation (external non-zero exit stays pooled)
+    let err_script = if cfg!(windows) {
+        "[Console]::Error.WriteLine('err_msg'); cmd.exe /d /c exit 7"
+    } else {
+        "echo err_msg >&2; exit 7"
+    };
+    let er = reg.call_tool("run_shell", json!({ "command": err_script, "strict": false }), &ctx).await;
+    assert_eq!(er["structuredContent"]["pooled"], true);
+    assert_eq!(er["structuredContent"]["exitCode"], 7);
+    assert!(er["structuredContent"]["stderr"].as_str().unwrap().contains("err_msg"));
+    // Verify subsequent call is clean (no leftover exitCode or stderr)
+    let clean = reg.call_tool("run_shell", json!({ "command": if cfg!(windows) { "Write-Output clean_after_err" } else { "echo clean_after_err" } }), &ctx).await;
+    assert_eq!(clean["structuredContent"]["exitCode"], 0);
+    assert!(clean["structuredContent"]["stdout"].as_str().unwrap().contains("clean_after_err"));
+    assert!(clean["structuredContent"]["stderr"].as_str().unwrap().trim().is_empty());
+
+    // Standalone exit 7 bypasses pool on Windows PowerShell/cmd without killing workers
+    let direct_exit = reg.call_tool("run_shell", json!({ "command": "exit 7", "strict": false }), &ctx).await;
+    assert_eq!(direct_exit["structuredContent"]["exitCode"], 7);
+    if cfg!(windows) {
+        assert!(direct_exit["structuredContent"].get("pooled").is_none());
+    }
+
+    // HOSTMCP_SHELL_POOL=0 disables pooling
+    let (reg_off, _cfg2, _p2, dir2) = setup_registry(&[("ALLOW_UNSAFE_SHELL", "1"), ("HOSTMCP_SHELL_POOL", "0")]);
+    let off_r = reg_off.call_tool("run_shell", json!({ "command": if cfg!(windows) { "Write-Output no_pool" } else { "echo no_pool" } }), &ctx).await;
+    assert_eq!(off_r["structuredContent"]["exitCode"], 0);
+    assert!(off_r["structuredContent"].get("pooled").is_none());
+
+    let _ = std::fs::remove_dir_all(&dir2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

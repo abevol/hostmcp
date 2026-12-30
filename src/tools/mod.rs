@@ -6,13 +6,14 @@ pub mod port_proxy;
 pub mod search;
 pub mod system;
 
-use crate::core::audit::{json_byte_len, AuditEvent, AuditLogger};
+use crate::core::audit::{AuditEvent, AuditLogger};
 use crate::core::auth::AuthService;
 use crate::core::config::RuntimeConfig;
 use crate::core::port_proxy::PortProxy;
 use crate::core::types::AuthContext;
-use crate::mcp::protocol::error_result;
+use crate::mcp::protocol::{encode_error_result, error_result, gzip_bytes, server_info_json};
 use crate::tools::desktop::DesktopAvailability;
+use bytes::Bytes;
 use chrono::Utc;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,6 +25,59 @@ use std::time::Instant;
 use tokio::sync::broadcast;
 
 pub type ToolFuture<'a> = Pin<Box<dyn Future<Output = Value> + Send + 'a>>;
+pub type ToolRawFuture<'a> = Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>>;
+
+#[derive(Debug, Clone)]
+pub struct ToolOutput {
+    pub result_json: Vec<u8>,
+    pub is_error: bool,
+    pub error_code: Option<String>,
+    pub error_msg: Option<String>,
+}
+
+impl ToolOutput {
+    pub fn from_value(result: Value) -> Self {
+        let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+        let error_code = result
+            .get("structuredContent")
+            .and_then(|sc| sc.get("code"))
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned);
+        let error_msg = if is_error {
+            result
+                .get("content")
+                .and_then(|c| c.get(0))
+                .and_then(|i| i.get("text"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        let result_json = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            result_json,
+            is_error,
+            error_code,
+            error_msg,
+        }
+    }
+
+    pub fn error(message: impl Into<String>, code: Option<&str>) -> Self {
+        let msg = message.into();
+        let result_json = encode_error_result(&msg, code);
+        Self {
+            result_json,
+            is_error: true,
+            error_code: code.map(ToOwned::to_owned),
+            error_msg: Some(msg),
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::from_slice(&self.result_json)
+            .unwrap_or_else(|_| error_result("Invalid tool output JSON", Some("INTERNAL_ERROR")))
+    }
+}
 
 #[derive(Clone)]
 pub struct ToolContext {
@@ -38,6 +92,9 @@ pub struct ToolContext {
 pub trait ToolHandler: Send + Sync {
     fn descriptor(&self) -> Value;
     fn call<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolFuture<'a>;
+    fn call_raw<'a>(&'a self, args: Value, ctx: &'a ToolContext) -> ToolRawFuture<'a> {
+        Box::pin(async move { ToolOutput::from_value(self.call(args, ctx).await) })
+    }
 }
 
 pub const ORDERED_TOOL_NAMES: &[&str] = &[
@@ -67,10 +124,18 @@ struct DescriptorCacheKey {
 }
 
 #[derive(Clone)]
+pub struct EncodedFrame {
+    pub plain: Bytes,
+    pub gzip: Option<Bytes>,
+}
+
+#[derive(Clone)]
 struct CachedDescriptors {
     list: Arc<Vec<Value>>,
     json: Arc<String>,
     hash: Arc<String>,
+    classic_frames: Arc<RwLock<HashMap<String, EncodedFrame>>>,
+    modern_frames: Arc<RwLock<HashMap<String, EncodedFrame>>>,
 }
 
 #[derive(Clone)]
@@ -232,6 +297,8 @@ impl ToolRegistry {
             list: Arc::new(out),
             json: Arc::new(json_str),
             hash: Arc::new(hash),
+            classic_frames: Arc::new(RwLock::new(HashMap::new())),
+            modern_frames: Arc::new(RwLock::new(HashMap::new())),
         };
         if let Ok(mut guard) = self.descriptor_cache.write() {
             guard.retain(|k, _| k.config_generation == st.config_generation);
@@ -255,12 +322,65 @@ impl ToolRegistry {
         (*self.cached_descriptors_for(auth_ctx).hash).clone()
     }
 
-    pub async fn call_tool(&self, name: &str, args: Value, auth_ctx: &AuthContext) -> Value {
+    pub fn tools_list_frame(&self, auth_ctx: &AuthContext, raw_id: &str, modern: bool, want_gzip: bool) -> EncodedFrame {
+        let entry = self.cached_descriptors_for(auth_ctx);
+        let cache = if modern {
+            &entry.modern_frames
+        } else {
+            &entry.classic_frames
+        };
+        if let Ok(guard) = cache.read()
+            && let Some(hit) = guard.get(raw_id)
+            && (!want_gzip || hit.gzip.is_some())
+        {
+            return hit.clone();
+        }
+        let plain_bytes = if modern {
+            let st = self.config.snapshot();
+            let srv_info = serde_json::to_string(&server_info_json(&st.server_name, &st.version))
+                .unwrap_or_else(|_| "{}".into());
+            let mut buf = Vec::with_capacity(entry.json.len() + srv_info.len() + raw_id.len() + 160);
+            buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+            buf.extend_from_slice(raw_id.as_bytes());
+            buf.extend_from_slice(b",\"result\":{\"ttlMs\":0,\"cacheScope\":\"private\",\"tools\":");
+            buf.extend_from_slice(entry.json.as_bytes());
+            buf.extend_from_slice(b",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":");
+            buf.extend_from_slice(srv_info.as_bytes());
+            buf.extend_from_slice(b"},\"resultType\":\"complete\"}}");
+            Bytes::from(buf)
+        } else {
+            let mut buf = Vec::with_capacity(entry.json.len() + raw_id.len() + 64);
+            buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+            buf.extend_from_slice(raw_id.as_bytes());
+            buf.extend_from_slice(b",\"result\":{\"tools\":");
+            buf.extend_from_slice(entry.json.as_bytes());
+            buf.extend_from_slice(b"}}");
+            Bytes::from(buf)
+        };
+        let gzip = if want_gzip {
+            gzip_bytes(&plain_bytes).map(Bytes::from)
+        } else {
+            None
+        };
+        let frame = EncodedFrame {
+            plain: plain_bytes,
+            gzip,
+        };
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(raw_id.to_string(), frame.clone());
+        }
+        frame
+    }
+
+    pub async fn call_tool_raw(&self, name: &str, raw_args: &str, auth_ctx: &AuthContext) -> ToolOutput {
         let started = Instant::now();
-        let req_bytes = json_byte_len(&args);
+        let req_bytes = Some(raw_args.len() as u64);
         let caller = auth_ctx.caller().map(|c| c.id.clone());
 
-        let result = if name == "computer" && !{
+        let output = if name == "computer" && !{
             let st = self.config.snapshot();
             (st.allow_gui || st.allow_screenshot || st.allow_open)
                 && self.desktop_availability().is_available()
@@ -273,59 +393,58 @@ impl ToolRegistry {
                     "Desktop GUI tool 'computer' is disabled (enable ALLOW_GUI, ALLOW_SCREENSHOT, or ALLOW_OPEN).".to_string()
                 }
             };
-            error_result(reason, Some("HEADLESS_UNAVAILABLE"))
+            ToolOutput::error(reason, Some("HEADLESS_UNAVAILABLE"))
         } else if let Some(tool) = self.tools.get(name) {
-            if !args.is_object() {
-                error_result(
+            let parsed_res = if raw_args.trim().is_empty() {
+                Ok(json!({}))
+            } else {
+                serde_json::from_str::<Value>(raw_args)
+            };
+            match parsed_res {
+                Ok(args) if args.is_object() => {
+                    let ctx = ToolContext {
+                        config: self.config.clone(),
+                        auth: self.auth.clone(),
+                        audit: self.audit.clone(),
+                        port_proxy: self.port_proxy.clone(),
+                        tools_changed_tx: self.tools_changed_tx.clone(),
+                        auth_ctx: auth_ctx.clone(),
+                    };
+                    tool.call_raw(args, &ctx).await
+                }
+                _ => ToolOutput::error(
                     format!("Invalid arguments for {name}: expected JSON object."),
                     Some("INVALID_ARGUMENTS"),
-                )
-            } else {
-                let ctx = ToolContext {
-                    config: self.config.clone(),
-                    auth: self.auth.clone(),
-                    audit: self.audit.clone(),
-                    port_proxy: self.port_proxy.clone(),
-                    tools_changed_tx: self.tools_changed_tx.clone(),
-                    auth_ctx: auth_ctx.clone(),
-                };
-                tool.call(args, &ctx).await
+                ),
             }
         } else {
-            error_result(format!("Unknown tool: {name}"), Some("NOT_FOUND"))
+            ToolOutput::error(format!("Unknown tool: {name}"), Some("NOT_FOUND"))
         };
 
-        let is_err = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
-        let error_code = result
-            .get("structuredContent")
-            .and_then(|sc| sc.get("code"))
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
-        let error_msg = if is_err {
-            result
-                .get("content")
-                .and_then(|c| c.get(0))
-                .and_then(|i| i.get("text"))
-                .and_then(|v| v.as_str())
-                .map(ToOwned::to_owned)
-        } else {
-            None
-        };
-        let res_bytes = json_byte_len(&result);
+        let res_bytes = Some(output.result_json.len() as u64);
         self.audit.record(AuditEvent {
             time: Utc::now().to_rfc3339(),
             tool: name.to_string(),
-            ok: !is_err,
+            ok: !output.is_error,
             auth_kind: auth_ctx.kind_str().to_string(),
             duration_ms: started.elapsed().as_millis() as u64,
             req_bytes,
             res_bytes,
             caller,
-            denied: if error_code.as_deref() == Some("UNAUTHORIZED") { Some(true) } else { None },
-            error_code,
-            error: error_msg,
+            denied: if output.error_code.as_deref() == Some("UNAUTHORIZED") {
+                Some(true)
+            } else {
+                None
+            },
+            error_code: output.error_code.clone(),
+            error: output.error_msg.clone(),
         });
-        result
+        output
+    }
+
+    pub async fn call_tool(&self, name: &str, args: Value, auth_ctx: &AuthContext) -> Value {
+        let raw_args = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+        self.call_tool_raw(name, &raw_args, auth_ctx).await.to_value()
     }
 }
 

@@ -43,6 +43,18 @@ pub fn run_menu<R: BufRead, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> MenuOutcome {
+    run_menu_with_status(base, lang, is_running, None, false, reader, writer)
+}
+
+pub fn run_menu_with_status<R: BufRead, W: Write>(
+    base: SavedCliConfig,
+    lang: CliLang,
+    is_running: bool,
+    status_banner: Option<&str>,
+    saved_exists: bool,
+    reader: &mut R,
+    writer: &mut W,
+) -> MenuOutcome {
     #[derive(Clone, Copy)]
     enum Stage {
         Main,
@@ -86,7 +98,25 @@ pub fn run_menu<R: BufRead, W: Write>(
                     } else {
                         std::env::current_dir().unwrap_or_default().join(p)
                     };
-                    root = crate::core::config::normalize_lexical(&abs).display().to_string();
+                    let normalized = crate::core::config::normalize_lexical(&abs);
+                    if !normalized.is_dir() {
+                        let _ = writeln!(
+                            writer,
+                            "{} ({})",
+                            lang.t("Warning: directory does not exist", "警告：目录不存在", "警告: ディレクトリが存在しません"),
+                            normalized.display()
+                        );
+                        let confirm = read_line_trimmed(
+                            reader,
+                            writer,
+                            lang.t("Use anyway? [y/N]: ", "仍要使用？[y/N]: ", "このまま使用しますか？[y/N]: "),
+                        )
+                        .unwrap_or_default();
+                        if !confirm.eq_ignore_ascii_case("y") && !confirm.eq_ignore_ascii_case("yes") {
+                            continue;
+                        }
+                    }
+                    root = normalized.display().to_string();
                     stage = Stage::Tunnel;
                 }
             }
@@ -166,8 +196,14 @@ pub fn run_menu<R: BufRead, W: Write>(
                             format!("{}{}", lang.t("Automatic full-control MCP", "自动全权限 MCP", "自動フル権限 MCP"), def),
                             lang.t("Custom MCP", "自定义 MCP", "カスタム MCP").to_string(),
                         ];
+                        if saved_exists {
+                            list.push(lang.t("Quick resume saved config", "快速恢复上次配置", "保存済み設定ですぐ起動").to_string());
+                        }
                         if is_running {
                             list.push(lang.t("Disconnect running instance", "断开当前连接", "実行中の接続を切断").to_string());
+                        }
+                        if let Some(banner) = status_banner {
+                            let _ = writeln!(writer, "[{banner}]");
                         }
                         ("HostMCP CLI", list, 1)
                     }
@@ -251,7 +287,12 @@ pub fn run_menu<R: BufRead, W: Write>(
                             cfg.tunnel = TunnelProvider::Auto;
                             return MenuOutcome::Start(cfg);
                         }
-                        if n == 3 && is_running {
+                        let resume_idx = if saved_exists { Some(3) } else { None };
+                        let stop_idx = if is_running { Some(if saved_exists { 4 } else { 3 }) } else { None };
+                        if Some(n) == resume_idx {
+                            return MenuOutcome::Start(cfg);
+                        }
+                        if Some(n) == stop_idx {
                             return MenuOutcome::Stop;
                         }
                         stage = Stage::Mode;

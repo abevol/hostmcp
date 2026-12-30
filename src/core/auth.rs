@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use url::Url;
@@ -165,27 +165,22 @@ fn sessions_writer_loop(
     inner: Arc<Mutex<AuthInner>>,
     rx: std::sync::mpsc::Receiver<SessionsPersistMsg>,
 ) {
-    loop {
-        match rx.recv() {
-            Ok(SessionsPersistMsg::Dirty) => {
-                // Coalesce rapid initialize/remove bursts before flushing to disk.
-                let mut flush_now = false;
-                loop {
-                    match rx.recv_timeout(std::time::Duration::from_millis(100)) {
-                        Ok(SessionsPersistMsg::Dirty) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            flush_now = true;
-                            break;
-                        }
-                    }
-                }
-                persist_sessions_snapshot(&config, &inner);
-                if flush_now {
+    while let Ok(SessionsPersistMsg::Dirty) = rx.recv() {
+        // Coalesce rapid initialize/remove bursts before flushing to disk.
+        let mut flush_now = false;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(SessionsPersistMsg::Dirty) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    flush_now = true;
                     break;
                 }
             }
-            Err(_) => break,
+        }
+        persist_sessions_snapshot(&config, &inner);
+        if flush_now {
+            break;
         }
     }
 }
@@ -194,7 +189,7 @@ fn sessions_writer_loop(
 pub struct AuthService {
     config: RuntimeConfig,
     inner: Arc<Mutex<AuthInner>>,
-    sessions_writer: Arc<SessionsWriterHandle>,
+    sessions_writer: Arc<OnceLock<SessionsWriterHandle>>,
 }
 
 #[derive(Debug)]
@@ -353,30 +348,37 @@ impl AuthService {
             csrf_secret_seed: random_token(24),
             ..AuthInner::default()
         };
-        let artifact_dir = config.snapshot().artifact_dir.clone();
-        if let Ok(Some(cf)) = read_json_file::<ClientsFile>(&artifact_dir.join("oauth-clients.json")) {
-            let now = now_ms();
-            for c in cf.clients {
-                if c.pending_expires_at.is_none_or(|exp| exp > now) {
-                    inner.clients.insert(c.client_id.clone(), c);
+        let st = config.snapshot();
+        let is_stdio = st.tunnel_mode == "stdio";
+        let load_oauth = !is_stdio && st.connection_mode != ConnectionMode::Local;
+        let artifact_dir = st.artifact_dir.clone();
+        if load_oauth {
+            if let Ok(Some(cf)) = read_json_file::<ClientsFile>(&artifact_dir.join("oauth-clients.json")) {
+                let now = now_ms();
+                for c in cf.clients {
+                    if c.pending_expires_at.is_none_or(|exp| exp > now) {
+                        inner.clients.insert(c.client_id.clone(), c);
+                    }
+                }
+            }
+            if let Ok(Some(gf)) = read_json_file::<GrantsFile>(&artifact_dir.join("oauth-grants.json")) {
+                inner.revoked_before_ms = gf.revoked_before_ms;
+                for g in gf.grants {
+                    inner.grants.insert(g.grant_id.clone(), g);
+                }
+            }
+            if let Ok(Some(uc)) = read_json_file::<UsedCodesFile>(&artifact_dir.join("oauth-used-codes.json")) {
+                let now = now_ms();
+                for (k, exp) in uc.codes {
+                    if exp > now {
+                        inner.used_codes.insert(k, exp);
+                    }
                 }
             }
         }
-        if let Ok(Some(gf)) = read_json_file::<GrantsFile>(&artifact_dir.join("oauth-grants.json")) {
-            inner.revoked_before_ms = gf.revoked_before_ms;
-            for g in gf.grants {
-                inner.grants.insert(g.grant_id.clone(), g);
-            }
-        }
-        if let Ok(Some(uc)) = read_json_file::<UsedCodesFile>(&artifact_dir.join("oauth-used-codes.json")) {
-            let now = now_ms();
-            for (k, exp) in uc.codes {
-                if exp > now {
-                    inner.used_codes.insert(k, exp);
-                }
-            }
-        }
-        if let Ok(Some(sf)) = read_json_file::<SessionsFile>(&artifact_dir.join("mcp-sessions.json")) {
+        if !is_stdio
+            && let Ok(Some(sf)) = read_json_file::<SessionsFile>(&artifact_dir.join("mcp-sessions.json"))
+        {
             let now = now_ms();
             for s in sf.sessions {
                 if s.expires_at > now {
@@ -386,31 +388,22 @@ impl AuthService {
         }
 
         let inner = Arc::new(Mutex::new(inner));
-        let (sess_tx, sess_rx) = std::sync::mpsc::channel();
-        let bg_cfg = config.clone();
-        let bg_inner = inner.clone();
-        let sess_join = std::thread::Builder::new()
-            .name("hostmcp-session-writer".into())
-            .spawn(move || sessions_writer_loop(bg_cfg, bg_inner, sess_rx))
-            .ok();
-
         let service = Self {
             config: config.clone(),
             inner,
-            sessions_writer: Arc::new(SessionsWriterHandle {
-                tx: Some(sess_tx),
-                join: sess_join,
-            }),
+            sessions_writer: Arc::new(OnceLock::new()),
         };
 
-        let svc_clone = service.clone();
-        let mut rx = config.subscribe_secret_rotation();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                while rx.recv().await.is_ok() {
-                    svc_clone.purge_on_secret_rotation();
-                }
-            });
+        if !is_stdio {
+            let svc_clone = service.clone();
+            let mut rx = config.subscribe_secret_rotation();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    while rx.recv().await.is_ok() {
+                        svc_clone.purge_on_secret_rotation();
+                    }
+                });
+            }
         }
         service
     }
@@ -457,40 +450,32 @@ impl AuthService {
         peer.ip().is_loopback()
     }
 
-    pub fn is_loopback_host_header(&self, headers: &HeaderMap) -> bool {
+    pub fn is_loopback_host_header_with(&self, st: &crate::core::config::ConfigState, headers: &HeaderMap) -> bool {
         let Some(raw) = header_str(headers, "host") else {
             return false;
         };
-        let host = raw.trim().to_ascii_lowercase();
-        let port = self.config.snapshot().port;
-        ["127.0.0.1", "localhost", "[::1]"].into_iter().any(|h| {
-            let expected = if port == 80 {
-                h.to_string()
-            } else {
-                format!("{h}:{port}")
-            };
-            host == expected
-        })
+        let host = raw.trim();
+        st.loopback_hosts.iter().any(|h| host.eq_ignore_ascii_case(h))
     }
 
-    pub fn has_cross_site_origin(&self, headers: &HeaderMap) -> bool {
+    pub fn is_loopback_host_header(&self, headers: &HeaderMap) -> bool {
+        let st = self.config.snapshot();
+        self.is_loopback_host_header_with(&st, headers)
+    }
+
+    pub fn has_cross_site_origin_with(&self, st: &crate::core::config::ConfigState, headers: &HeaderMap) -> bool {
         if let Some(site) = header_str(headers, "sec-fetch-site")
             && site.trim().eq_ignore_ascii_case("cross-site")
         {
             return true;
         }
         if let Some(origin) = header_str(headers, "origin") {
-            let lower = origin.trim().to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                let port = self.config.snapshot().port;
-                let ok = ["127.0.0.1", "localhost", "[::1]"].into_iter().any(|h| {
-                    let expected = if port == 80 {
-                        format!("http://{h}")
-                    } else {
-                        format!("http://{h}:{port}")
-                    };
-                    lower == expected
-                });
+            let trimmed = origin.trim();
+            if trimmed.len() >= 7
+                && (trimmed[..7].eq_ignore_ascii_case("http://")
+                    || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")))
+            {
+                let ok = st.loopback_origins.iter().any(|o| trimmed.eq_ignore_ascii_case(o));
                 if !ok {
                     return true;
                 }
@@ -499,28 +484,107 @@ impl AuthService {
         false
     }
 
-    pub fn is_trusted_direct_loopback(&self, headers: &HeaderMap, peer: SocketAddr) -> bool {
+    pub fn has_cross_site_origin(&self, headers: &HeaderMap) -> bool {
         let st = self.config.snapshot();
+        self.has_cross_site_origin_with(&st, headers)
+    }
+
+    pub fn is_trusted_direct_loopback_with(&self, st: &crate::core::config::ConfigState, headers: &HeaderMap, peer: SocketAddr) -> bool {
         let raw_tcp = st.connection_mode != ConnectionMode::Local
             && st.tunnel_mode == "frp_custom"
             && st.frp_proxy_type == "tcp";
-        self.is_direct_loopback(headers, peer)
-            && self.is_loopback_host_header(headers)
-            && !self.has_cross_site_origin(headers)
-            && !raw_tcp
+        !raw_tcp
+            && self.is_direct_loopback(headers, peer)
+            && self.is_loopback_host_header_with(st, headers)
+            && !self.has_cross_site_origin_with(st, headers)
     }
 
-    pub fn extract_secret_key(&self, headers: &HeaderMap, query: &HashMap<String, String>) -> Option<String> {
+    pub fn is_trusted_direct_loopback(&self, headers: &HeaderMap, peer: SocketAddr) -> bool {
+        let st = self.config.snapshot();
+        self.is_trusted_direct_loopback_with(&st, headers, peer)
+    }
+
+    pub fn extract_secret_key_opt(&self, headers: &HeaderMap, query: Option<&HashMap<String, String>>) -> Option<String> {
         if let Some(v) = header_str(headers, "x-secret-key") {
             let clean = v.trim();
             if !clean.is_empty() {
                 return Some(clean.to_string());
             }
         }
-        query
+        query?
             .get("secret-key")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn extract_secret_key(&self, headers: &HeaderMap, query: &HashMap<String, String>) -> Option<String> {
+        self.extract_secret_key_opt(headers, Some(query))
+    }
+
+    pub fn has_valid_secret_key_with(
+        &self,
+        st: &crate::core::config::ConfigState,
+        headers: &HeaderMap,
+        query: Option<&HashMap<String, String>>,
+    ) -> bool {
+        if st.secret_key.is_empty() {
+            return false;
+        }
+        if let Some(v) = header_str(headers, "x-secret-key") {
+            let clean = v.trim();
+            if !clean.is_empty() {
+                return safe_equal(clean, &st.secret_key);
+            }
+        }
+        if let Some(q) = query
+            && let Some(v) = q.get("secret-key")
+        {
+            let clean = v.trim();
+            if !clean.is_empty() {
+                return safe_equal(clean, &st.secret_key);
+            }
+        }
+        false
+    }
+
+    pub fn has_valid_secret_key(&self, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
+        let st = self.config.snapshot();
+        self.has_valid_secret_key_with(&st, headers, Some(query))
+    }
+
+    pub fn authenticate_request_with(
+        &self,
+        st: &crate::core::config::ConfigState,
+        headers: &HeaderMap,
+        query: Option<&HashMap<String, String>>,
+        trusted_loopback: bool,
+    ) -> AuthContext {
+        if self.has_valid_secret_key_with(st, headers, query) {
+            return AuthContext::SecretKey {
+                caller: self.resolve_caller(headers, "secret-key"),
+            };
+        }
+        if let Some(bearer) = self.extract_bearer_token(headers) {
+            if !st.secret_key.is_empty() && safe_equal(&bearer, &st.secret_key) {
+                return AuthContext::SecretKey {
+                    caller: self.resolve_caller(headers, "bearer-secret"),
+                };
+            }
+            if let Some(tok) = self.verify_stateless_token(&bearer, "access") {
+                return AuthContext::OAuthBearer {
+                    client_id: tok.c.clone(),
+                    scope: tok.s,
+                    grant_id: tok.g,
+                    caller: self.resolve_caller(headers, &format!("oauth:{}", tok.c)),
+                };
+            }
+        }
+        if trusted_loopback {
+            return AuthContext::LocalLoopback {
+                caller: self.resolve_caller(headers, "loopback"),
+            };
+        }
+        AuthContext::Anonymous
     }
 
     pub fn extract_bearer_token(&self, headers: &HeaderMap) -> Option<String> {
@@ -531,14 +595,6 @@ impl AuthService {
         } else {
             None
         }
-    }
-
-    pub fn has_valid_secret_key(&self, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
-        let Some(provided) = self.extract_secret_key(headers, query) else {
-            return false;
-        };
-        let expected = self.config.snapshot().secret_key.clone();
-        !expected.is_empty() && safe_equal(&provided, &expected)
     }
 
     pub fn resolve_caller(&self, headers: &HeaderMap, fallback_id: &str) -> CallerInfo {
@@ -1084,6 +1140,25 @@ impl AuthService {
         )
     }
 
+    fn notify_sessions_dirty(&self) {
+        let handle = self.sessions_writer.get_or_init(|| {
+            let (sess_tx, sess_rx) = std::sync::mpsc::channel();
+            let bg_cfg = self.config.clone();
+            let bg_inner = self.inner.clone();
+            let sess_join = std::thread::Builder::new()
+                .name("hostmcp-session-writer".into())
+                .spawn(move || sessions_writer_loop(bg_cfg, bg_inner, sess_rx))
+                .ok();
+            SessionsWriterHandle {
+                tx: Some(sess_tx),
+                join: sess_join,
+            }
+        });
+        if let Some(ref tx) = handle.tx {
+            let _ = tx.send(SessionsPersistMsg::Dirty);
+        }
+    }
+
     pub fn register_mcp_session(&self, client_name: &str, auth_kind: &str) -> String {
         let now = now_ms();
         let sid = format!("hmcp_s_{}", random_token(18));
@@ -1103,9 +1178,7 @@ impl AuthService {
             }
             guard.sessions.insert(sid.clone(), rec);
         }
-        if let Some(ref tx) = self.sessions_writer.tx {
-            let _ = tx.send(SessionsPersistMsg::Dirty);
-        }
+        self.notify_sessions_dirty();
         sid
     }
 
@@ -1126,9 +1199,7 @@ impl AuthService {
                 return;
             }
         }
-        if let Some(ref tx) = self.sessions_writer.tx {
-            let _ = tx.send(SessionsPersistMsg::Dirty);
-        }
+        self.notify_sessions_dirty();
     }
 
     fn sign_csrf(&self, client_id: &str, redirect_uri: &str, state: &str, challenge: &str, scope: &str) -> String {

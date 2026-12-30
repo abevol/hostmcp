@@ -3,9 +3,12 @@ pub mod auth;
 pub mod auth_page;
 pub mod config;
 pub mod coord;
+pub mod dashboard_page;
 pub mod logging;
 pub mod port_proxy;
+pub mod shell_pool;
 pub mod types;
+pub mod workspace_index;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 

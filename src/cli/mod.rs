@@ -1,5 +1,7 @@
+pub mod completions;
 pub mod daemon;
 pub mod menu;
+pub mod ops;
 pub mod service;
 
 use crate::core::types::{AccessMode, CliLang, ProfileSlug, TunnelProvider};
@@ -8,16 +10,19 @@ use std::path::PathBuf;
 
 #[derive(Debug, Clone, Args, Default)]
 pub struct SharedOpts {
-    #[arg(long, value_name = "PATH")]
+    #[arg(short = 'r', long, value_name = "PATH")]
     pub root: Option<String>,
 
     #[arg(long, visible_alias = "instance", value_name = "NAME", env = "HOSTMCP_PROFILE")]
     pub profile: Option<String>,
 
-    #[arg(long, conflicts_with = "full_control")]
+    #[arg(long, conflicts_with_all = ["read_write", "full_control"])]
     pub read_only: bool,
 
-    #[arg(long, conflicts_with = "read_only")]
+    #[arg(long, conflicts_with_all = ["read_only", "full_control"])]
+    pub read_write: bool,
+
+    #[arg(long, conflicts_with_all = ["read_only", "read_write"])]
     pub full_control: bool,
 
     #[arg(long, value_name = "MODE")]
@@ -47,16 +52,16 @@ pub struct SharedOpts {
     #[arg(long = "ts-hostname", value_name = "NAME")]
     pub ts_hostname: Option<String>,
 
-    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=65535))]
+    #[arg(short = 'p', long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=65535))]
     pub port: Option<u16>,
 
     #[arg(long = "local-only")]
     pub local_only: bool,
 
-    #[arg(long, conflicts_with = "foreground")]
+    #[arg(short = 'd', long, conflicts_with = "foreground")]
     pub daemon: bool,
 
-    #[arg(long, conflicts_with = "daemon")]
+    #[arg(short = 'f', long, conflicts_with = "daemon")]
     pub foreground: bool,
 
     #[arg(long)]
@@ -74,6 +79,9 @@ pub struct SharedOpts {
     args_conflicts_with_subcommands = false
 )]
 pub struct Cli {
+    #[arg(long, global = true)]
+    pub json: bool,
+
     #[command(flatten)]
     pub opts: SharedOpts,
 
@@ -98,6 +106,78 @@ pub enum Command {
         lang: Option<String>,
     },
     Stop {
+        #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Ps {
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Doctor {
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Connect {
+        target: Option<String>,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long)]
+        stdio: bool,
+        #[arg(long, default_value = "hostmcp")]
+        name: String,
+        #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Logs {
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+        #[arg(short = 'f', long)]
+        follow: bool,
+        #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Audit {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        lines: usize,
+        #[arg(short = 'f', long)]
+        follow: bool,
+        #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Reload {
+        #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Restart {
+        #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    RotateKey {
+        #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
+        profile: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    Completions {
+        shell: String,
+    },
+    Ui {
+        #[arg(long = "no-open")]
+        no_open: bool,
         #[arg(long, visible_alias = "instance", env = "HOSTMCP_PROFILE")]
         profile: Option<String>,
         #[arg(long)]
@@ -137,12 +217,68 @@ pub enum ParsedCommand {
     Status {
         profile: ProfileSlug,
         lang: CliLang,
+        json: bool,
     },
     Url {
         profile: ProfileSlug,
         lang: CliLang,
+        json: bool,
     },
     Stop {
+        profile: ProfileSlug,
+        lang: CliLang,
+        json: bool,
+    },
+    Ps {
+        lang: CliLang,
+        json: bool,
+    },
+    Doctor {
+        lang: CliLang,
+        json: bool,
+    },
+    Connect {
+        target: Option<String>,
+        apply: bool,
+        stdio: bool,
+        name: String,
+        profile: ProfileSlug,
+        lang: CliLang,
+        json: bool,
+    },
+    Logs {
+        lines: usize,
+        follow: bool,
+        profile: ProfileSlug,
+        lang: CliLang,
+    },
+    Audit {
+        lines: usize,
+        follow: bool,
+        profile: ProfileSlug,
+        lang: CliLang,
+        json: bool,
+    },
+    Reload {
+        profile: ProfileSlug,
+        lang: CliLang,
+        json: bool,
+    },
+    Restart {
+        profile: ProfileSlug,
+        lang: CliLang,
+        lang_raw: String,
+    },
+    RotateKey {
+        profile: ProfileSlug,
+        lang: CliLang,
+        json: bool,
+    },
+    Completions {
+        shell: String,
+    },
+    Ui {
+        no_open: bool,
         profile: ProfileSlug,
         lang: CliLang,
     },
@@ -214,6 +350,7 @@ fn resolve_roots(raw: &str) -> Result<String, String> {
 fn has_non_interactive_start_flags(opts: &SharedOpts) -> bool {
     opts.root.is_some()
         || opts.read_only
+        || opts.read_write
         || opts.full_control
         || opts.tunnel.is_some()
         || opts.cf_token.is_some()
@@ -249,9 +386,10 @@ fn normalize_shared(opts: SharedOpts, is_stdio: bool) -> Result<NormalizedOpts, 
             || opts.ts_authkey.is_some()
             || opts.ts_hostname.is_some())
     {
-        return Err(lang
-            .t("Conflicting options", "参数冲突", "オプションが競合しています")
-            .to_string());
+        return Err(format!(
+            "{}\nCause: `hostmcp stdio` does not accept HTTP/daemon/tunnel flags (--port, --tunnel, --local-only, --daemon, --foreground, --resume).\nNext: run `hostmcp stdio -r <dir> --read-only|--read-write|--full-control`.",
+            lang.t("Conflicting options", "参数冲突", "オプションが競合しています")
+        ));
     }
 
     let profile = opts
@@ -261,6 +399,8 @@ fn normalize_shared(opts: SharedOpts, is_stdio: bool) -> Result<NormalizedOpts, 
         .unwrap_or_default();
     let mode = if opts.read_only {
         Some(AccessMode::Read)
+    } else if opts.read_write {
+        Some(AccessMode::Write)
     } else if opts.full_control {
         Some(AccessMode::Full)
     } else {
@@ -307,16 +447,20 @@ fn normalize_shared(opts: SharedOpts, is_stdio: bool) -> Result<NormalizedOpts, 
 }
 
 fn merge_opts(global: SharedOpts, sub: SharedOpts) -> Result<SharedOpts, String> {
-    if (global.read_only && sub.full_control) || (global.full_control && sub.read_only) {
-        return Err("Conflicting options".to_string());
+    let mode_count = (global.read_only || sub.read_only) as u8
+        + (global.read_write || sub.read_write) as u8
+        + (global.full_control || sub.full_control) as u8;
+    if mode_count > 1 {
+        return Err("Conflicting options.\nCause: multiple access modes (--read-only, --read-write, --full-control) were combined.\nNext: pass only one access mode flag.".to_string());
     }
     if (global.daemon && sub.foreground) || (global.foreground && sub.daemon) {
-        return Err("Conflicting options".to_string());
+        return Err("Conflicting options.\nCause: both --daemon and --foreground were specified.\nNext: pass only `-d/--daemon` or `-f/--foreground`.".to_string());
     }
     Ok(SharedOpts {
         root: sub.root.or(global.root),
         profile: sub.profile.or(global.profile),
         read_only: global.read_only || sub.read_only,
+        read_write: global.read_write || sub.read_write,
         full_control: global.full_control || sub.full_control,
         tunnel: sub.tunnel.or(global.tunnel),
         cf_token: sub.cf_token.or(global.cf_token),
@@ -346,6 +490,7 @@ where
 }
 
 pub fn parse_cli(cli: Cli) -> Result<ParsedCommand, String> {
+    let json = cli.json;
     let global = cli.opts;
     match cli.command {
         None => {
@@ -373,7 +518,7 @@ pub fn parse_cli(cli: Cli) -> Result<ParsedCommand, String> {
                 .as_deref()
                 .map(ProfileSlug::parse)
                 .unwrap_or_default();
-            Ok(ParsedCommand::Status { profile, lang })
+            Ok(ParsedCommand::Status { profile, lang, json })
         }
         Some(Command::Url { profile, lang }) => {
             let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
@@ -382,7 +527,7 @@ pub fn parse_cli(cli: Cli) -> Result<ParsedCommand, String> {
                 .as_deref()
                 .map(ProfileSlug::parse)
                 .unwrap_or_default();
-            Ok(ParsedCommand::Url { profile, lang })
+            Ok(ParsedCommand::Url { profile, lang, json })
         }
         Some(Command::Stop { profile, lang }) => {
             let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
@@ -391,7 +536,87 @@ pub fn parse_cli(cli: Cli) -> Result<ParsedCommand, String> {
                 .as_deref()
                 .map(ProfileSlug::parse)
                 .unwrap_or_default();
-            Ok(ParsedCommand::Stop { profile, lang })
+            Ok(ParsedCommand::Stop { profile, lang, json })
+        }
+        Some(Command::Ps { lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            Ok(ParsedCommand::Ps { lang, json })
+        }
+        Some(Command::Doctor { lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            Ok(ParsedCommand::Doctor { lang, json })
+        }
+        Some(Command::Connect { target, apply, dry_run, stdio, name, profile, lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            let profile = profile
+                .or(global.profile)
+                .as_deref()
+                .map(ProfileSlug::parse)
+                .unwrap_or_default();
+            Ok(ParsedCommand::Connect {
+                target,
+                apply: apply && !dry_run,
+                stdio,
+                name,
+                profile,
+                lang,
+                json,
+            })
+        }
+        Some(Command::Logs { lines, follow, profile, lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            let profile = profile
+                .or(global.profile)
+                .as_deref()
+                .map(ProfileSlug::parse)
+                .unwrap_or_default();
+            Ok(ParsedCommand::Logs { lines, follow, profile, lang })
+        }
+        Some(Command::Audit { lines, follow, profile, lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            let profile = profile
+                .or(global.profile)
+                .as_deref()
+                .map(ProfileSlug::parse)
+                .unwrap_or_default();
+            Ok(ParsedCommand::Audit { lines, follow, profile, lang, json })
+        }
+        Some(Command::Reload { profile, lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            let profile = profile
+                .or(global.profile)
+                .as_deref()
+                .map(ProfileSlug::parse)
+                .unwrap_or_default();
+            Ok(ParsedCommand::Reload { profile, lang, json })
+        }
+        Some(Command::Restart { profile, lang }) => {
+            let (lang, lang_raw) = resolve_lang(lang.or(global.lang).as_deref())?;
+            let profile = profile
+                .or(global.profile)
+                .as_deref()
+                .map(ProfileSlug::parse)
+                .unwrap_or_default();
+            Ok(ParsedCommand::Restart { profile, lang, lang_raw })
+        }
+        Some(Command::RotateKey { profile, lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            let profile = profile
+                .or(global.profile)
+                .as_deref()
+                .map(ProfileSlug::parse)
+                .unwrap_or_default();
+            Ok(ParsedCommand::RotateKey { profile, lang, json })
+        }
+        Some(Command::Completions { shell }) => Ok(ParsedCommand::Completions { shell }),
+        Some(Command::Ui { no_open, profile, lang }) => {
+            let (lang, _) = resolve_lang(lang.or(global.lang).as_deref())?;
+            let profile = profile
+                .or(global.profile)
+                .as_deref()
+                .map(ProfileSlug::parse)
+                .unwrap_or_default();
+            Ok(ParsedCommand::Ui { no_open, profile, lang })
         }
         Some(Command::Service { action }) => match action {
             ServiceAction::Install { profile, lang } => {
@@ -454,7 +679,33 @@ mod tests {
         assert!(matches!(parse_from(["hostmcp", "status"]).unwrap(), ParsedCommand::Status { .. }));
         assert!(matches!(parse_from(["hostmcp", "url", "--profile", "work"]).unwrap(), ParsedCommand::Url { .. }));
         assert!(matches!(parse_from(["hostmcp", "stop"]).unwrap(), ParsedCommand::Stop { .. }));
+        assert!(matches!(parse_from(["hostmcp", "ps", "--json"]).unwrap(), ParsedCommand::Ps { json: true, .. }));
+        assert!(matches!(parse_from(["hostmcp", "doctor", "--json"]).unwrap(), ParsedCommand::Doctor { json: true, .. }));
+        assert!(matches!(parse_from(["hostmcp", "connect", "print"]).unwrap(), ParsedCommand::Connect { apply: false, .. }));
+        assert!(matches!(parse_from(["hostmcp", "logs", "-n", "10"]).unwrap(), ParsedCommand::Logs { lines: 10, .. }));
+        assert!(matches!(parse_from(["hostmcp", "audit", "-n", "5", "--json"]).unwrap(), ParsedCommand::Audit { lines: 5, json: true, .. }));
+        assert!(matches!(parse_from(["hostmcp", "reload"]).unwrap(), ParsedCommand::Reload { .. }));
+        assert!(matches!(parse_from(["hostmcp", "restart"]).unwrap(), ParsedCommand::Restart { .. }));
+        assert!(matches!(parse_from(["hostmcp", "rotate-key"]).unwrap(), ParsedCommand::RotateKey { .. }));
+        assert!(matches!(parse_from(["hostmcp", "completions", "powershell"]).unwrap(), ParsedCommand::Completions { .. }));
+        assert!(matches!(parse_from(["hostmcp", "ui", "--no-open"]).unwrap(), ParsedCommand::Ui { no_open: true, .. }));
         assert!(matches!(parse_from(["hostmcp", "service", "install"]).unwrap(), ParsedCommand::ServiceInstall { .. }));
         assert!(matches!(parse_from(["hostmcp", "service", "uninstall"]).unwrap(), ParsedCommand::ServiceUninstall { .. }));
+    }
+
+    #[test]
+    fn parses_read_write_and_short_flags() {
+        match parse_from(["hostmcp", "-r", ".", "-p", "9090", "-d", "--read-write"]).unwrap() {
+            ParsedCommand::Start { interactive, opts } => {
+                assert!(!interactive);
+                assert_eq!(opts.mode, Some(AccessMode::Write));
+                assert_eq!(opts.port, Some(9090));
+                assert_eq!(opts.daemon, Some(true));
+                assert!(opts.root.is_some());
+            }
+            _ => panic!("expected Start"),
+        }
+        assert!(parse_from(["hostmcp", "--read-write", "--read-only"]).is_err());
+        assert!(parse_from(["hostmcp", "--read-write", "--full-control"]).is_err());
     }
 }
