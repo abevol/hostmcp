@@ -14,6 +14,7 @@ use flate2::read::GzDecoder;
 use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -167,9 +168,10 @@ pub fn sanitize_cf_label(raw: &str) -> String {
 pub fn default_cf_subdomain(device_id: &str) -> String {
     let trimmed = device_id.trim();
     if trimmed.is_empty() {
-        "hostmcp".into()
+        "mcp".into()
     } else {
-        sanitize_cf_label(&format!("hostmcp-{}", trimmed.replace('_', "-")))
+        let digest = Sha256::digest(trimmed.as_bytes());
+        format!("mcp-{}", hex::encode(&digest[..3]))
     }
 }
 
@@ -1355,8 +1357,13 @@ mod tests {
 
     #[test]
     fn sanitize_and_normalize_helpers() {
-        assert_eq!(default_cf_subdomain("windows_ab12_cd"), "hostmcp-windows-ab12-cd");
-        assert_eq!(default_cf_subdomain(""), "hostmcp");
+        let sub = default_cf_subdomain("windows_ab12_cd");
+        assert!(sub.starts_with("mcp-"));
+        assert_eq!(sub.len(), 10);
+        assert!(sub[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_eq!(sub, default_cf_subdomain("windows_ab12_cd"));
+        assert_ne!(sub, default_cf_subdomain("windows_ef34_gh"));
+        assert_eq!(default_cf_subdomain(""), "mcp");
         assert_eq!(
             normalize_cf_host_input(Some("  HTTPS://MCP.Example.COM/ ")).as_deref(),
             Some("mcp.example.com")
