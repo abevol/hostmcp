@@ -1,12 +1,15 @@
-use crate::core::logging::{append_bounded_log, backup_log_path, bound_existing_log, ensure_private_dir, read_tail_lines, LOG_LIMIT_BYTES};
+use crate::core::logging::{backup_log_path, bound_existing_log, ensure_private_dir, read_tail_lines, rename_with_retry, LOG_LIMIT_BYTES};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use tokio::sync::broadcast;
 
 const MAX_MEMORY_EVENTS: usize = 200;
+const MAX_BATCH_WRITE: usize = 64;
 
 const SAFE_ERROR_CODES: &[&str] = &[
     "INVALID_ARGUMENTS",
@@ -126,9 +129,116 @@ pub fn build_audit_stats(entries: &[AuditEvent]) -> AuditStats {
     stats
 }
 
+enum AuditWriteMsg {
+    Line(Vec<u8>),
+    Flush(mpsc::SyncSender<()>),
+}
+
+struct AuditWriterHandle {
+    tx: Option<mpsc::Sender<AuditWriteMsg>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for AuditWriterHandle {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn open_audit_writer(path: &Path) -> io::Result<(BufWriter<File>, u64)> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok((BufWriter::with_capacity(16 * 1024, f), size))
+}
+
+fn write_audit_line(
+    actions_file: &Path,
+    bak_file: &Path,
+    writer_opt: &mut Option<BufWriter<File>>,
+    cur_bytes: &mut u64,
+    line: &[u8],
+) {
+    if line.len() as u64 > LOG_LIMIT_BYTES {
+        return;
+    }
+    if writer_opt.is_none() {
+        match open_audit_writer(actions_file) {
+            Ok((w, sz)) => {
+                *writer_opt = Some(w);
+                *cur_bytes = sz;
+            }
+            Err(_) => return,
+        }
+    }
+    if cur_bytes.saturating_add(line.len() as u64) > LOG_LIMIT_BYTES {
+        if let Some(mut w) = writer_opt.take() {
+            let _ = w.flush();
+        }
+        let _ = rename_with_retry(actions_file, bak_file);
+        match open_audit_writer(actions_file) {
+            Ok((w, sz)) => {
+                *writer_opt = Some(w);
+                *cur_bytes = sz;
+            }
+            Err(_) => return,
+        }
+    }
+    if let Some(w) = writer_opt.as_mut()
+        && w.write_all(line).is_ok()
+    {
+        *cur_bytes = cur_bytes.saturating_add(line.len() as u64);
+    }
+}
+
+fn audit_writer_loop(actions_file: PathBuf, rx: mpsc::Receiver<AuditWriteMsg>) {
+    let bak_file = backup_log_path(&actions_file);
+    let mut writer_opt: Option<BufWriter<File>> = None;
+    let mut cur_bytes: u64 = 0;
+
+    while let Ok(first) = rx.recv() {
+        let mut flush_acks = Vec::new();
+        match first {
+            AuditWriteMsg::Line(line) => {
+                write_audit_line(&actions_file, &bak_file, &mut writer_opt, &mut cur_bytes, &line);
+            }
+            AuditWriteMsg::Flush(ack) => flush_acks.push(ack),
+        }
+        for _ in 1..MAX_BATCH_WRITE {
+            match rx.try_recv() {
+                Ok(AuditWriteMsg::Line(line)) => {
+                    write_audit_line(&actions_file, &bak_file, &mut writer_opt, &mut cur_bytes, &line);
+                }
+                Ok(AuditWriteMsg::Flush(ack)) => flush_acks.push(ack),
+                Err(_) => break,
+            }
+        }
+        if let Some(w) = writer_opt.as_mut() {
+            let _ = w.flush();
+        }
+        for ack in flush_acks {
+            let _ = ack.send(());
+        }
+    }
+    if let Some(mut w) = writer_opt.take() {
+        let _ = w.flush();
+    }
+}
+
 #[derive(Clone)]
 pub struct AuditLogger {
     actions_file: PathBuf,
+    writer: Arc<AuditWriterHandle>,
     memory: Arc<Mutex<VecDeque<AuditEvent>>>,
     events_tx: broadcast::Sender<AuditEvent>,
 }
@@ -160,11 +270,27 @@ impl AuditLogger {
             }
         }
 
+        let (tx, rx) = mpsc::channel::<AuditWriteMsg>();
+        let writer_file = actions_file.clone();
+        let join = std::thread::Builder::new()
+            .name("hostmcp-audit-writer".into())
+            .spawn(move || audit_writer_loop(writer_file, rx))
+            .ok();
         let (events_tx, _) = broadcast::channel(128);
         Self {
             actions_file,
+            writer: Arc::new(AuditWriterHandle { tx: Some(tx), join }),
             memory: Arc::new(Mutex::new(memory)),
             events_tx,
+        }
+    }
+
+    pub fn flush(&self) {
+        if let Some(ref tx) = self.writer.tx {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(AuditWriteMsg::Flush(ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
         }
     }
 
@@ -173,9 +299,11 @@ impl AuditLogger {
             ev.time = Utc::now().to_rfc3339();
         }
         let safe = sanitize_event(ev);
-        if let Ok(mut line) = serde_json::to_vec(&safe) {
+        if let Some(ref tx) = self.writer.tx
+            && let Ok(mut line) = serde_json::to_vec(&safe)
+        {
             line.push(b'\n');
-            let _ = append_bounded_log(&self.actions_file, &line, true, LOG_LIMIT_BYTES);
+            let _ = tx.send(AuditWriteMsg::Line(line));
         }
         if let Ok(mut guard) = self.memory.lock() {
             guard.push_back(safe.clone());
@@ -196,6 +324,7 @@ impl AuditLogger {
     }
 
     pub fn read_all_bounded(&self) -> Vec<AuditEvent> {
+        self.flush();
         let mut out = Vec::new();
         for path in [backup_log_path(&self.actions_file), self.actions_file.clone()] {
             for line in read_tail_lines(&path, LOG_LIMIT_BYTES as usize) {
@@ -215,6 +344,71 @@ impl AuditLogger {
     }
 }
 
+struct CountingWriter(u64);
+
+impl Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn json_byte_len<T: Serialize>(value: &T) -> Option<u64> {
-    serde_json::to_vec(value).ok().map(|v| v.len() as u64)
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value).ok()?;
+    Some(counter.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_writer_flushes_and_reads_back_bounded_events() {
+        let dir = std::env::temp_dir().join(format!("hostmcp-audit-test-{}", uuid::Uuid::new_v4()));
+        let logger = AuditLogger::new(&dir);
+        for i in 0..10 {
+            logger.record(AuditEvent {
+                tool: format!("read_file_{i}"),
+                ok: true,
+                auth_kind: "local".into(),
+                duration_ms: i,
+                req_bytes: Some(12),
+                res_bytes: Some(42),
+                ..Default::default()
+            });
+        }
+        logger.flush();
+        let loaded = logger.read_all_bounded();
+        assert_eq!(loaded.len(), 10);
+        assert_eq!(loaded[0].tool, "read_file_0");
+        assert_eq!(loaded[9].tool, "read_file_9");
+        assert_eq!(json_byte_len(&serde_json::json!({"a": 123})), Some(9));
+        drop(logger);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_rotates_log_at_limit() {
+        let dir = std::env::temp_dir().join(format!("hostmcp-audit-rot-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("actions.jsonl");
+        let bak = backup_log_path(&log);
+        let mut writer = None;
+        let mut cur = 0u64;
+        write_audit_line(&log, &bak, &mut writer, &mut cur, &vec![b'a'; 1024]);
+        let mut large = vec![b'b'; (LOG_LIMIT_BYTES as usize).saturating_sub(100)];
+        large.push(b'\n');
+        write_audit_line(&log, &bak, &mut writer, &mut cur, &large);
+        if let Some(mut w) = writer.take() {
+            let _ = w.flush();
+        }
+        assert!(bak.exists());
+        assert!(log.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

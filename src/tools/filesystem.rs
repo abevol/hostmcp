@@ -1,4 +1,5 @@
-use crate::core::config::RuntimeConfig;
+use crate::core::audit::json_byte_len;
+use crate::core::config::{ConfigState, RuntimeConfig};
 use crate::mcp::protocol::{error_result, ok_result};
 use crate::tools::patch::apply_patch_operations;
 use crate::tools::{ToolContext, ToolFuture, ToolHandler};
@@ -8,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use zip::ZipArchive;
@@ -229,6 +230,7 @@ fn walk_dir_entries(
     offset: usize,
     limit: usize,
 ) -> (Vec<Value>, bool, Vec<String>) {
+    let st = config.snapshot();
     let mut entries = Vec::new();
     let mut unreadable = Vec::new();
     let mut seen = 0usize;
@@ -237,6 +239,7 @@ fn walk_dir_entries(
     #[allow(clippy::too_many_arguments)]
     fn recurse(
         config: &RuntimeConfig,
+        st: &ConfigState,
         dir: &Path,
         root: &Path,
         depth: usize,
@@ -259,24 +262,31 @@ fn walk_dir_entries(
                 return;
             }
         };
-        let mut items: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
-        items.sort();
-        for item in items {
-            let name = item.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        let mut items: Vec<(String, fs::DirEntry)> = Vec::new();
+        for entry in read.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
             if !include_hidden && name.starts_with('.') {
                 continue;
             }
-            if config.assert_public_path(&item).is_err() {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&item) else {
+            items.push((name, entry));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, entry) in items {
+            let item = entry.path();
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            let kind = if meta.is_symlink() {
+            let is_symlink = ft.is_symlink();
+            if config.assert_public_dir_entry(st, &item, is_symlink).is_err() {
+                continue;
+            }
+            let is_dir = ft.is_dir();
+            let is_file = ft.is_file();
+            let kind = if is_symlink {
                 "symlink"
-            } else if meta.is_dir() {
+            } else if is_dir {
                 "directory"
-            } else if meta.is_file() {
+            } else if is_file {
                 "file"
             } else {
                 "other"
@@ -286,6 +296,11 @@ fn walk_dir_entries(
                     *truncated = true;
                     return;
                 }
+                let size = if is_file {
+                    entry.metadata().map(|m| m.len()).unwrap_or(0)
+                } else {
+                    0
+                };
                 let rel = item
                     .strip_prefix(root)
                     .unwrap_or(&item)
@@ -295,13 +310,14 @@ fn walk_dir_entries(
                     "name": name,
                     "path": rel,
                     "type": kind,
-                    "size": if meta.is_file() { meta.len() } else { 0 },
+                    "size": size,
                 }));
             }
             *seen += 1;
-            if meta.is_dir() && !meta.is_symlink() && depth < max_depth {
+            if is_dir && !is_symlink && depth < max_depth {
                 recurse(
                     config,
+                    st,
                     &item,
                     root,
                     depth + 1,
@@ -323,6 +339,7 @@ fn walk_dir_entries(
 
     recurse(
         config,
+        &st,
         root,
         root,
         1,
@@ -353,7 +370,8 @@ fn read_single_file(
     let file_path = config
         .resolve_allowed_path(raw_path, true, "read")
         .map_err(|e| (e.to_string(), "PATH_DENIED"))?;
-    let meta = fs::metadata(&file_path).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+    let mut f = File::open(&file_path).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+    let meta = f.metadata().map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
     if !meta.is_file() {
         return Err((format!("Target \"{}\" is not a regular file.", file_path.display()), "INVALID_ARGUMENTS"));
     }
@@ -377,19 +395,18 @@ fn read_single_file(
         || args.get("offset").is_some()
         || args.get("limit").is_some()
         || args.get("withLineNumbers").and_then(|v| v.as_bool()).unwrap_or(false);
+    let check_archive_or_binary = encoding == "utf8" && !has_byte_offset && !strict_batch_utf8;
 
-    if encoding == "utf8" && !has_byte_offset && !strict_batch_utf8 {
-        let mut head = vec![0u8; 4096.min(meta.len() as usize)];
-        if let Ok(mut f) = File::open(&file_path) {
-            let n = f.read(&mut head).unwrap_or(0);
-            head.truncate(n);
+    let check_head = |head: &[u8]| -> Option<Result<(Value, Option<Vec<u8>>), (String, &'static str)>> {
+        if !check_archive_or_binary {
+            return None;
         }
         let ext = file_path
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| format!(".{}", s.to_ascii_lowercase()))
             .unwrap_or_default();
-        if (matches!(ext.as_str(), ".docx" | ".xlsx" | ".pptx" | ".zip")) && is_zip_magic(&head) {
+        if matches!(ext.as_str(), ".docx" | ".xlsx" | ".pptx" | ".zip") && is_zip_magic(head) {
             if meta.len() > MAX_OFFICE_EXTRACT_FILE_BYTES {
                 let msg = format!(
                     "Binary archive too large for auto-extract ({} bytes). Use encoding=\"base64\" with byteOffset or transfer_file.",
@@ -403,7 +420,7 @@ fn read_single_file(
                     "format": ext.trim_start_matches('.'),
                     "content": msg,
                 });
-                return Ok((payload, None));
+                return Some(Ok((payload, None)));
             }
             if let Ok((fmt, extracted)) = extract_archive_text(&file_path, &ext, max_bytes) {
                 let payload = json!({
@@ -414,10 +431,10 @@ fn read_single_file(
                     "format": fmt,
                     "content": extracted,
                 });
-                return Ok((payload, None));
+                return Some(Ok((payload, None)));
             }
         }
-        if looks_binary(&head) {
+        if looks_binary(head) {
             let msg = format!(
                 "Binary file detected ({} bytes). Use encoding=\"base64\" and byteOffset/maxBytes to read raw bytes.",
                 meta.len()
@@ -429,17 +446,21 @@ fn read_single_file(
                 "binary": true,
                 "content": msg,
             });
-            return Ok((payload, None));
+            return Some(Ok((payload, None)));
         }
-    }
+        None
+    };
 
     if encoding == "utf8" && has_line_opts && !has_byte_offset {
         if meta.len() > MAX_LINE_READ_FILE_BYTES {
             return Err((format!("File size ({}) exceeds line-read limit ({MAX_LINE_READ_FILE_BYTES}).", meta.len()), "INVALID_ARGUMENTS"));
         }
-        let raw = fs::read_to_string(&file_path).map_err(|e| (e.to_string(), "INVALID_ARGUMENTS"))?;
-        let lines: Vec<&str> = raw.lines().collect();
-        let total_lines = lines.len();
+        let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
+        f.read_to_end(&mut raw_bytes).map_err(|e| (e.to_string(), "INVALID_ARGUMENTS"))?;
+        if let Some(early) = check_head(&raw_bytes[..raw_bytes.len().min(4096)]) {
+            return early;
+        }
+        let raw = String::from_utf8(raw_bytes).map_err(|e| (e.to_string(), "INVALID_ARGUMENTS"))?;
         let start_1 = if let Some(s) = args.get("startLine").and_then(|v| v.as_u64()) {
             (s as usize).max(1)
         } else if let Some(off) = args.get("offset").and_then(|v| v.as_u64()) {
@@ -454,31 +475,47 @@ fn read_single_file(
             .map(|n| n as usize)
             .unwrap_or(2000)
             .clamp(1, 2000);
-        let end_1 = args
-            .get("endLine")
-            .and_then(|v| v.as_u64())
-            .map(|n| (n as usize).min(total_lines))
-            .unwrap_or_else(|| (start_1 + max_lines - 1).min(total_lines));
+        let requested_end = args.get("endLine").and_then(|v| v.as_u64()).map(|n| n as usize);
         let with_nums = args.get("withLineNumbers").and_then(|v| v.as_bool()).unwrap_or(false);
-        let mut selected = Vec::new();
-        if start_1 <= total_lines && end_1 >= start_1 {
-            for (idx, line) in lines[start_1 - 1..end_1].iter().enumerate().take(max_lines) {
-                if with_nums {
-                    selected.push(format!("{}: {line}", start_1 + idx));
-                } else {
-                    selected.push((*line).to_string());
-                }
+
+        let mut total_lines = 0usize;
+        let mut selected_count = 0usize;
+        let mut content = String::new();
+        for (idx, line) in raw.lines().enumerate() {
+            let line_no = idx + 1;
+            total_lines = line_no;
+            if line_no < start_1 || selected_count >= max_lines {
+                continue;
             }
+            if let Some(end_lim) = requested_end
+                && line_no > end_lim
+            {
+                continue;
+            }
+            if selected_count > 0 {
+                content.push('\n');
+            }
+            if with_nums {
+                use std::fmt::Write as _;
+                let _ = write!(&mut content, "{line_no}: {line}");
+            } else {
+                content.push_str(line);
+            }
+            selected_count += 1;
         }
-        let content = selected.join("\n");
-        let truncated = end_1 < total_lines || (start_1 - 1 + selected.len()) < total_lines;
+        let end_1 = if selected_count == 0 {
+            start_1 - 1
+        } else {
+            start_1 - 1 + selected_count
+        };
+        let truncated = end_1 < total_lines;
         let payload = json!({
             "path": file_path.display().to_string(),
             "encoding": "utf8",
             "size": meta.len(),
             "totalLines": total_lines,
             "startLine": start_1,
-            "endLine": start_1 - 1 + selected.len(),
+            "endLine": end_1,
             "truncated": truncated,
             "content": content,
         });
@@ -486,13 +523,24 @@ fn read_single_file(
     }
 
     let byte_offset = args.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0);
-    let mut f = File::open(&file_path).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
     if byte_offset > 0 {
         f.seek(SeekFrom::Start(byte_offset)).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
     }
-    let mut buf = vec![0u8; max_bytes];
-    let n = f.read(&mut buf).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?;
+    let read_cap = if meta.len() > byte_offset {
+        ((meta.len() - byte_offset) as usize).min(max_bytes)
+    } else {
+        0
+    };
+    let mut buf = vec![0u8; read_cap];
+    let n = if read_cap > 0 {
+        f.read(&mut buf).map_err(|e| (e.to_string(), "INTERNAL_ERROR"))?
+    } else {
+        0
+    };
     buf.truncate(n);
+    if let Some(early) = check_head(&buf[..buf.len().min(4096)]) {
+        return early;
+    }
     let next_offset = byte_offset + n as u64;
     let eof = next_offset >= meta.len();
 
@@ -501,7 +549,7 @@ fn read_single_file(
     } else if strict_batch_utf8 {
         String::from_utf8(buf.clone()).map_err(|_| ("Invalid UTF-8 bytes.".into(), "BATCH_UTF8_INVALID"))?
     } else {
-        String::from_utf8_lossy(&buf).to_string()
+        String::from_utf8_lossy(&buf).into_owned()
     };
 
     let payload = json!({
@@ -545,11 +593,7 @@ impl ToolHandler for ListDirectoryTool {
             if let Err(e) = ctx.auth.require_read_auth(&ctx.auth_ctx) {
                 return error_result(e.message, Some(e.code));
             }
-            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-            let dir = match ctx.config.resolve_allowed_path(raw, true, "read") {
-                Ok(p) => p,
-                Err(e) => return error_result(e.to_string(), Some("PATH_DENIED")),
-            };
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".").to_string();
             let depth = args.get("depth").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 3) as usize;
             let include_hidden = args.get("includeHidden").and_then(|v| v.as_bool()).unwrap_or(false);
             let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -560,22 +604,36 @@ impl ToolHandler for ListDirectoryTool {
                 .map(|n| n as usize)
                 .unwrap_or(default_limit)
                 .clamp(1, 2000);
-            let (entries, truncated, unreadable) = walk_dir_entries(&ctx.config, &dir, depth, include_hidden, offset, limit);
-            let mut payload = json!({
-                "root": dir.display().to_string(),
-                "offset": offset,
-                "limit": limit,
-                "count": entries.len(),
-                "truncated": truncated,
-                "hasMore": truncated,
-                "nextOffset": if truncated { json!(offset + entries.len()) } else { Value::Null },
-                "entries": entries,
-            });
-            if !unreadable.is_empty() {
-                payload["unreadableDirs"] = json!(unreadable);
-                payload["warnings"] = json!([format!("Skipped {} unreadable subdirectory(s).", unreadable.len())]);
+            let cfg = ctx.config.clone();
+            match tokio::task::spawn_blocking(move || {
+                let dir = cfg.resolve_allowed_path(&raw, true, "read")?;
+                Ok::<_, crate::core::config::ConfigError>((
+                    dir.clone(),
+                    walk_dir_entries(&cfg, &dir, depth, include_hidden, offset, limit),
+                ))
+            })
+            .await
+            {
+                Ok(Ok((dir, (entries, truncated, unreadable)))) => {
+                    let mut payload = json!({
+                        "root": dir.display().to_string(),
+                        "offset": offset,
+                        "limit": limit,
+                        "count": entries.len(),
+                        "truncated": truncated,
+                        "hasMore": truncated,
+                        "nextOffset": if truncated { json!(offset + entries.len()) } else { Value::Null },
+                        "entries": entries,
+                    });
+                    if !unreadable.is_empty() {
+                        payload["unreadableDirs"] = json!(unreadable);
+                        payload["warnings"] = json!([format!("Skipped {} unreadable subdirectory(s).", unreadable.len())]);
+                    }
+                    ok_result(payload.to_string(), Some(payload))
+                }
+                Ok(Err(e)) => error_result(e.to_string(), Some("PATH_DENIED")),
+                Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
             }
-            ok_result(payload.to_string(), Some(payload))
         })
     }
 }
@@ -625,106 +683,129 @@ impl ToolHandler for ReadFileTool {
                 if arr.is_empty() || arr.len() > 20 {
                     return error_result("paths must contain 1 to 20 valid paths.", Some("INVALID_ARGUMENTS"));
                 }
-                let mut results: Vec<Value> = (0..arr.len())
-                    .map(|i| json!({ "index": i, "ok": false, "code": "BATCH_LIMIT" }))
-                    .collect();
-                let render = |res: &[Value]| {
-                    let payload = json!({
-                        "results": res,
-                        "responseLimitBytes": MAX_BATCH_READ_RESPONSE_BYTES,
-                        "responseLimitScope": "tool_result_json",
-                    });
-                    ok_result(payload.to_string(), Some(payload))
-                };
-                for (index, item) in arr.iter().enumerate() {
-                    let Some(p) = item.as_str().filter(|s| !s.is_empty() && s.len() <= 4096) else {
-                        results[index] = json!({ "index": index, "ok": false, "code": "READ_FAILED" });
-                        continue;
+                let arr_owned = arr.clone();
+                let cfg = ctx.config.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    let mut results: Vec<Value> = (0..arr_owned.len())
+                        .map(|i| json!({ "index": i, "ok": false, "code": "BATCH_LIMIT" }))
+                        .collect();
+                    let render = |res: &[Value]| {
+                        let payload = json!({
+                            "results": res,
+                            "responseLimitBytes": MAX_BATCH_READ_RESPONSE_BYTES,
+                            "responseLimitScope": "tool_result_json",
+                        });
+                        ok_result(payload.to_string(), Some(payload))
                     };
-                    let mut sub = args.clone();
-                    if let Some(m) = sub.as_object_mut() {
-                        m.remove("paths");
-                        m.insert("path".into(), json!(p));
-                    }
-                    match read_single_file(&ctx.config, &sub, true) {
-                        Ok((original, maybe_raw)) => {
-                            results[index] = json!({ "index": index, "ok": true, "file": original, "limitedByBatchBudget": false });
-                            let cur_size = serde_json::to_vec(&render(&results)).map(|v| v.len()).unwrap_or(usize::MAX);
-                            if cur_size <= MAX_BATCH_READ_RESPONSE_BYTES {
-                                continue;
-                            }
-                            let Some(raw_bytes) = maybe_raw else {
-                                results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT", "reason": "USE_SMALLER_RANGE_OR_BYTE_OFFSET" });
-                                continue;
-                            };
-                            let encoded = original.get("encoding").and_then(|v| v.as_str()) == Some("base64");
-                            let base_off = original.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let total_sz = original.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let make_partial = |len: usize| {
-                                let mut end = len.min(raw_bytes.len());
-                                if !encoded {
-                                    while end > 0 && end < raw_bytes.len() && (raw_bytes[end] & 0xc0) == 0x80 {
-                                        end -= 1;
+                    let rendered_len = |res: &[Value]| -> usize {
+                        let payload = json!({
+                            "results": res,
+                            "responseLimitBytes": MAX_BATCH_READ_RESPONSE_BYTES,
+                            "responseLimitScope": "tool_result_json",
+                        });
+                        let text_len = json_byte_len(&payload).unwrap_or(0) as usize;
+                        // Conservative check via exact tool_result_json serialization without cloning payload text twice.
+                        let envelope = json!({
+                            "content": [{ "type": "text", "text": payload.to_string() }],
+                            "structuredContent": payload,
+                        });
+                        json_byte_len(&envelope).map(|v| v as usize).unwrap_or(text_len)
+                    };
+                    for (index, item) in arr_owned.iter().enumerate() {
+                        let Some(p) = item.as_str().filter(|s| !s.is_empty() && s.len() <= 4096) else {
+                            results[index] = json!({ "index": index, "ok": false, "code": "READ_FAILED" });
+                            continue;
+                        };
+                        let mut sub = args.clone();
+                        if let Some(m) = sub.as_object_mut() {
+                            m.remove("paths");
+                            m.insert("path".into(), json!(p));
+                        }
+                        match read_single_file(&cfg, &sub, true) {
+                            Ok((original, maybe_raw)) => {
+                                results[index] = json!({ "index": index, "ok": true, "file": original, "limitedByBatchBudget": false });
+                                if rendered_len(&results) <= MAX_BATCH_READ_RESPONSE_BYTES {
+                                    continue;
+                                }
+                                let Some(raw_bytes) = maybe_raw else {
+                                    results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT", "reason": "USE_SMALLER_RANGE_OR_BYTE_OFFSET" });
+                                    continue;
+                                };
+                                let encoded = original.get("encoding").and_then(|v| v.as_str()) == Some("base64");
+                                let base_off = original.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let total_sz = original.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let make_partial = |len: usize| {
+                                    let mut end = len.min(raw_bytes.len());
+                                    if !encoded {
+                                        while end > 0 && end < raw_bytes.len() && (raw_bytes[end] & 0xc0) == 0x80 {
+                                            end -= 1;
+                                        }
+                                    }
+                                    let next_off = base_off + end as u64;
+                                    let eof = next_off >= total_sz;
+                                    let mut fobj = original.clone();
+                                    if let Some(m) = fobj.as_object_mut() {
+                                        let txt = if encoded {
+                                            B64.encode(&raw_bytes[..end])
+                                        } else {
+                                            String::from_utf8_lossy(&raw_bytes[..end]).into_owned()
+                                        };
+                                        m.insert("content".into(), json!(txt));
+                                        m.insert("bytesRead".into(), json!(end));
+                                        m.insert("nextOffset".into(), json!(next_off));
+                                        m.insert("eof".into(), json!(eof));
+                                        m.insert("truncated".into(), json!(!eof));
+                                    }
+                                    json!({ "index": index, "ok": true, "file": fobj, "limitedByBatchBudget": end < raw_bytes.len() })
+                                };
+                                let mut low = 0usize;
+                                let mut high = raw_bytes.len();
+                                while low < high {
+                                    let mid = (low + high).div_ceil(2);
+                                    results[index] = make_partial(mid);
+                                    if rendered_len(&results) <= MAX_BATCH_READ_RESPONSE_BYTES {
+                                        low = mid;
+                                    } else {
+                                        high = mid - 1;
                                     }
                                 }
-                                let next_off = base_off + end as u64;
-                                let eof = next_off >= total_sz;
-                                let mut fobj = original.clone();
-                                if let Some(m) = fobj.as_object_mut() {
-                                    let txt = if encoded {
-                                        B64.encode(&raw_bytes[..end])
-                                    } else {
-                                        String::from_utf8_lossy(&raw_bytes[..end]).to_string()
-                                    };
-                                    m.insert("content".into(), json!(txt));
-                                    m.insert("bytesRead".into(), json!(end));
-                                    m.insert("nextOffset".into(), json!(next_off));
-                                    m.insert("eof".into(), json!(eof));
-                                    m.insert("truncated".into(), json!(!eof));
-                                }
-                                json!({ "index": index, "ok": true, "file": fobj, "limitedByBatchBudget": end < raw_bytes.len() })
-                            };
-                            let mut low = 0usize;
-                            let mut high = raw_bytes.len();
-                            while low < high {
-                                let mid = (low + high).div_ceil(2);
-                                results[index] = make_partial(mid);
-                                let sz = serde_json::to_vec(&render(&results)).map(|v| v.len()).unwrap_or(usize::MAX);
-                                if sz <= MAX_BATCH_READ_RESPONSE_BYTES {
-                                    low = mid;
+                                if low == 0 {
+                                    results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT" });
                                 } else {
-                                    high = mid - 1;
+                                    results[index] = make_partial(low);
                                 }
                             }
-                            if low == 0 {
-                                results[index] = json!({ "index": index, "ok": false, "code": "BATCH_LIMIT" });
-                            } else {
-                                results[index] = make_partial(low);
+                            Err((_, "BATCH_UTF8_INVALID")) => {
+                                results[index] = json!({
+                                    "index": index,
+                                    "ok": false,
+                                    "code": "UTF8_BYTES_INVALID",
+                                    "retryEncoding": "base64",
+                                    "byteOffset": args.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0),
+                                });
                             }
-                        }
-                        Err((_, "BATCH_UTF8_INVALID")) => {
-                            results[index] = json!({
-                                "index": index,
-                                "ok": false,
-                                "code": "UTF8_BYTES_INVALID",
-                                "retryEncoding": "base64",
-                                "byteOffset": args.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0),
-                            });
-                        }
-                        Err(_) => {
-                            results[index] = json!({ "index": index, "ok": false, "code": "READ_FAILED" });
+                            Err(_) => {
+                                results[index] = json!({ "index": index, "ok": false, "code": "READ_FAILED" });
+                            }
                         }
                     }
-                }
-                return render(&results);
+                    render(&results)
+                })
+                .await;
+                return match res {
+                    Ok(v) => v,
+                    Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
+                };
             }
 
-            match read_single_file(&ctx.config, &args, false) {
-                Ok((payload, _)) => {
+            let cfg = ctx.config.clone();
+            match tokio::task::spawn_blocking(move || read_single_file(&cfg, &args, false)).await {
+                Ok(Ok((payload, _))) => {
                     let text = payload.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     ok_result(text, Some(payload))
                 }
-                Err((msg, code)) => error_result(msg, Some(code)),
+                Ok(Err((msg, code))) => error_result(msg, Some(code)),
+                Err(e) => error_result(e.to_string(), Some("INTERNAL_ERROR")),
             }
         })
     }

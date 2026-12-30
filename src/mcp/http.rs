@@ -41,7 +41,7 @@ pub struct AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let mcp_path = state.config.snapshot().mcp_path;
+    let mcp_path = state.config.snapshot().mcp_path.clone();
     let well_known_mcp = format!("/.well-known/oauth-protected-resource{mcp_path}");
 
     let mut router = Router::new()
@@ -91,24 +91,25 @@ async fn handle_mcp_not_found() -> Response<Body> {
     json_response(StatusCode::NOT_FOUND, json!({ "ok": false, "error": "Not Found" }), &[])
 }
 
-fn cors_headers() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("access-control-allow-origin", "*"),
-        ("access-control-allow-methods", "GET, POST, DELETE, OPTIONS"),
-        (
-            "access-control-allow-headers",
-            "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, x-secret-key, X-HostMCP-Caller",
-        ),
-        ("access-control-expose-headers", "Mcp-Session-Id"),
-    ]
+const CORS_HEADERS: &[(&str, &str)] = &[
+    ("access-control-allow-origin", "*"),
+    ("access-control-allow-methods", "GET, POST, DELETE, OPTIONS"),
+    (
+        "access-control-allow-headers",
+        "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, x-secret-key, X-HostMCP-Caller",
+    ),
+    ("access-control-expose-headers", "Mcp-Session-Id"),
+];
+
+fn cors_headers() -> &'static [(&'static str, &'static str)] {
+    CORS_HEADERS
 }
 
-fn json_response(status: StatusCode, payload: Value, extra: &[(&str, String)]) -> Response<Body> {
-    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+fn raw_json_response(status: StatusCode, body: Vec<u8>, extra: &[(&str, String)]) -> Response<Body> {
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
-    for (k, v) in cors_headers() {
+    for &(k, v) in CORS_HEADERS {
         builder = builder.header(k, v);
     }
     for (k, v) in extra {
@@ -117,12 +118,17 @@ fn json_response(status: StatusCode, payload: Value, extra: &[(&str, String)]) -
     builder.body(Body::from(body)).unwrap()
 }
 
+fn json_response(status: StatusCode, payload: Value, extra: &[(&str, String)]) -> Response<Body> {
+    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+    raw_json_response(status, body, extra)
+}
+
 fn from_auth_spec(spec: HttpResponseSpec) -> Response<Body> {
     let status = StatusCode::from_u16(spec.status).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, spec.content_type);
-    for (k, v) in cors_headers() {
+    for &(k, v) in CORS_HEADERS {
         builder = builder.header(k, v);
     }
     for (k, v) in spec.headers {
@@ -170,7 +176,7 @@ fn extract_mcp_session_id(headers: &HeaderMap) -> Option<String> {
 
 async fn handle_cors_options() -> Response<Body> {
     let mut builder = Response::builder().status(StatusCode::NO_CONTENT);
-    for (k, v) in cors_headers() {
+    for &(k, v) in cors_headers() {
         builder = builder.header(k, v);
     }
     builder.body(Body::empty()).unwrap()
@@ -771,16 +777,28 @@ async fn handle_modern_rpc(
         );
     }
 
+    if method == "tools/list" {
+        let st = state.config.snapshot();
+        let tools_json = state.registry.descriptors_json_for(auth_ctx);
+        let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".into());
+        let srv_info = serde_json::to_string(&server_info_json(&st.server_name, &st.version))
+            .unwrap_or_else(|_| "{}".into());
+        let mut buf = Vec::with_capacity(tools_json.len() + srv_info.len() + id_json.len() + 160);
+        buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+        buf.extend_from_slice(id_json.as_bytes());
+        buf.extend_from_slice(b",\"result\":{\"ttlMs\":0,\"cacheScope\":\"private\",\"tools\":");
+        buf.extend_from_slice(tools_json.as_bytes());
+        buf.extend_from_slice(b",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":");
+        buf.extend_from_slice(srv_info.as_bytes());
+        buf.extend_from_slice(b"},\"resultType\":\"complete\"}}");
+        return raw_json_response(StatusCode::OK, buf, session_extra);
+    }
+
     let mut result = match method {
         "server/discover" => json!({
             "supportedVersions": supported_versions(),
             "capabilities": { "tools": { "listChanged": true } },
             "instructions": state.registry.instructions(),
-        }),
-        "tools/list" => json!({
-            "ttlMs": 0,
-            "cacheScope": "private",
-            "tools": state.registry.descriptors_for(auth_ctx),
         }),
         "tools/call" => {
             let args = body
@@ -837,7 +855,7 @@ async fn handle_classic_rpc(
     let Some(id) = obj.get("id").cloned() else {
         if method.starts_with("notifications/") {
             let mut builder = Response::builder().status(StatusCode::ACCEPTED);
-            for (k, v) in cors_headers() {
+            for &(k, v) in cors_headers() {
                 builder = builder.header(k, v);
             }
             for (k, v) in session_extra {
@@ -887,11 +905,17 @@ async fn handle_classic_rpc(
             )
         }
         "ping" => json_response(StatusCode::OK, jsonrpc_ok(id, json!({})), session_extra),
-        "tools/list" => json_response(
-            StatusCode::OK,
-            jsonrpc_ok(id, json!({ "tools": state.registry.descriptors_for(auth_ctx) })),
-            session_extra,
-        ),
+        "tools/list" => {
+            let tools_json = state.registry.descriptors_json_for(auth_ctx);
+            let id_json = serde_json::to_string(&id).unwrap_or_else(|_| "null".into());
+            let mut buf = Vec::with_capacity(tools_json.len() + id_json.len() + 64);
+            buf.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":");
+            buf.extend_from_slice(id_json.as_bytes());
+            buf.extend_from_slice(b",\"result\":{\"tools\":");
+            buf.extend_from_slice(tools_json.as_bytes());
+            buf.extend_from_slice(b"}}");
+            raw_json_response(StatusCode::OK, buf, session_extra)
+        }
         "tools/call" => {
             let name = body
                 .get("params")

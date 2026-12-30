@@ -9,7 +9,7 @@ use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Instant, SystemTime};
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -104,10 +104,14 @@ pub struct ConfigState {
     pub instance_id: String,
     pub device_id: String,
     pub env_file_path: PathBuf,
+    pub env_file_norm: String,
+    pub env_file_real_norm: String,
     pub runtime_dir: PathBuf,
     pub artifact_dir: PathBuf,
     pub audit_dir: PathBuf,
     pub guide_file_path: PathBuf,
+    pub guide_file_real_norm: Option<String>,
+    pub home_dir_norm: Option<String>,
     pub port: u16,
     pub host: String,
     pub connection_mode: ConnectionMode,
@@ -121,6 +125,7 @@ pub struct ConfigState {
     pub ui_language: String,
     pub default_shell: String,
     pub allowed_roots: Vec<PathBuf>,
+    pub allowed_roots_real_norm: Vec<String>,
     pub allow_writes: bool,
     pub allow_shell: bool,
     pub allow_unsafe_shell: bool,
@@ -189,13 +194,22 @@ pub struct SecretRotationEvent {
 
 type EnvSignature = Option<(Option<SystemTime>, u64)>;
 
+#[derive(Debug, Clone)]
+struct GuideCache {
+    last_check_ms: u64,
+    path: PathBuf,
+    sig: EnvSignature,
+    state: GuideState,
+}
+
 #[derive(Clone)]
 pub struct RuntimeConfig {
-    state: Arc<RwLock<ConfigState>>,
+    state: Arc<RwLock<Arc<ConfigState>>>,
     base_env: Arc<BTreeMap<String, String>>,
     env_sig: Arc<RwLock<EnvSignature>>,
     last_check_ms: Arc<AtomicU64>,
     runtime_relax_override: Arc<RwLock<Option<bool>>>,
+    guide_cache: Arc<RwLock<Option<GuideCache>>>,
     rotation_tx: broadcast::Sender<SecretRotationEvent>,
 }
 
@@ -299,7 +313,7 @@ impl RuntimeConfig {
             merged.get("SAFE_EXECUTABLES").map(String::as_str),
         );
 
-        let state = ConfigState {
+        let mut state = ConfigState {
             cwd: opts.cwd,
             platform,
             arch: env::consts::ARCH,
@@ -309,10 +323,14 @@ impl RuntimeConfig {
             instance_id,
             device_id,
             env_file_path,
+            env_file_norm: String::new(),
+            env_file_real_norm: String::new(),
             runtime_dir,
             artifact_dir,
             audit_dir,
             guide_file_path,
+            guide_file_real_norm: None,
+            home_dir_norm: None,
             port,
             host,
             connection_mode: conn_mode,
@@ -339,6 +357,7 @@ impl RuntimeConfig {
                 merged.get("HOSTMCP_DEFAULT_SHELL").map(String::as_str),
             ),
             allowed_roots,
+            allowed_roots_real_norm: Vec::new(),
             allow_writes: parse_flag(merged.get("ALLOW_WRITES")),
             allow_shell: parse_flag(merged.get("ALLOW_SHELL")),
             allow_unsafe_shell: parse_flag(merged.get("ALLOW_UNSAFE_SHELL")),
@@ -390,19 +409,21 @@ impl RuntimeConfig {
             last_reload_error: None,
         };
 
+        recompute_cached_paths(&mut state);
         let (rotation_tx, _) = broadcast::channel(16);
         Self {
-            state: Arc::new(RwLock::new(state)),
+            state: Arc::new(RwLock::new(Arc::new(state))),
             base_env: Arc::new(base_env),
             env_sig: Arc::new(RwLock::new(initial_sig)),
             last_check_ms: Arc::new(AtomicU64::new(0)),
             runtime_relax_override: Arc::new(RwLock::new(None)),
+            guide_cache: Arc::new(RwLock::new(None)),
             rotation_tx,
         }
     }
 
-    pub fn snapshot(&self) -> ConfigState {
-        self.state.read().expect("config lock poisoned").clone()
+    pub fn snapshot(&self) -> Arc<ConfigState> {
+        Arc::clone(&self.state.read().expect("config lock poisoned"))
     }
 
     pub fn base_env(&self) -> &BTreeMap<String, String> {
@@ -420,14 +441,16 @@ impl RuntimeConfig {
         public_mcp_url: String,
         tunnel_mode: String,
     ) {
-        let mut st = self.state.write().expect("config lock poisoned");
-        st.port = port;
-        st.connection_mode = connection_mode;
-        st.public_mcp_url = public_mcp_url;
-        st.quick_tunnel =
+        let mut guard = self.state.write().expect("config lock poisoned");
+        let mut next = (**guard).clone();
+        next.port = port;
+        next.connection_mode = connection_mode;
+        next.public_mcp_url = public_mcp_url;
+        next.quick_tunnel =
             connection_mode != ConnectionMode::Local && TunnelProvider::is_quick_tunnel_name(&tunnel_mode);
-        st.tunnel_mode = tunnel_mode;
-        st.config_generation += 1;
+        next.tunnel_mode = tunnel_mode;
+        next.config_generation += 1;
+        *guard = Arc::new(next);
     }
 
     pub fn set_relax_tool_annotations(&self, enabled: bool) -> bool {
@@ -435,9 +458,12 @@ impl RuntimeConfig {
             .runtime_relax_override
             .write()
             .expect("relax lock poisoned") = Some(enabled);
-        let mut st = self.state.write().expect("config lock poisoned");
-        let changed = st.relax_tool_annotations != enabled;
-        st.relax_tool_annotations = enabled;
+        let mut guard = self.state.write().expect("config lock poisoned");
+        let mut next = (**guard).clone();
+        let changed = next.relax_tool_annotations != enabled;
+        next.relax_tool_annotations = enabled;
+        next.config_generation += 1;
+        *guard = Arc::new(next);
         changed
     }
 
@@ -449,7 +475,7 @@ impl RuntimeConfig {
         }
         self.last_check_ms.store(now_ms, Ordering::Relaxed);
 
-        let env_path = self.snapshot().env_file_path;
+        let env_path = self.snapshot().env_file_path.clone();
         if !env_path.exists() {
             return false;
         }
@@ -463,10 +489,10 @@ impl RuntimeConfig {
         let raw = match fs::read_to_string(&env_path) {
             Ok(content) => content,
             Err(err) => {
-                self.state
-                    .write()
-                    .expect("config lock poisoned")
-                    .last_reload_error = Some(err.to_string());
+                let mut guard = self.state.write().expect("config lock poisoned");
+                let mut next = (**guard).clone();
+                next.last_reload_error = Some(err.to_string());
+                *guard = Arc::new(next);
                 return false;
             }
         };
@@ -484,7 +510,8 @@ impl RuntimeConfig {
         let mut rotated: Option<SecretRotationEvent> = None;
 
         {
-            let mut st = self.state.write().expect("config lock poisoned");
+            let mut guard = self.state.write().expect("config lock poisoned");
+            let mut st = (**guard).clone();
             let prev_secret = st.secret_key.clone();
             let prev_pin = st.control_pin.clone();
 
@@ -552,6 +579,7 @@ impl RuntimeConfig {
             if let Some(execs_raw) = pick("SAFE_EXECUTABLES") {
                 st.safe_executables = parse_safe_executables(Some(&execs_raw));
             }
+            recompute_cached_paths(&mut st);
             st.config_generation += 1;
             st.last_reload_error = None;
 
@@ -561,6 +589,7 @@ impl RuntimeConfig {
                     next_secret: st.secret_key.clone(),
                 });
             }
+            *guard = Arc::new(st);
         }
 
         if let Some(ev) = rotated {
@@ -569,22 +598,42 @@ impl RuntimeConfig {
         true
     }
 
+    pub fn assert_public_path_lexical(st: &ConfigState, candidate: &Path) -> Result<(), ConfigError> {
+        if is_private_runtime_component(candidate) {
+            return Err(ConfigError::PrivateRuntimePath);
+        }
+        let cand_norm = normalize_path_key(candidate);
+        if cand_norm == st.env_file_norm || cand_norm == st.env_file_real_norm {
+            return Err(ConfigError::PrivateRuntimePath);
+        }
+        if (st.is_read_only_mode() || st.sensitive_path_guard)
+            && is_sensitive_path_fast(candidate, st.home_dir_norm.as_deref())
+        {
+            return Err(ConfigError::SensitivePath);
+        }
+        Ok(())
+    }
+
+    pub fn assert_public_dir_entry(
+        &self,
+        st: &ConfigState,
+        candidate: &Path,
+        is_symlink: bool,
+    ) -> Result<(), ConfigError> {
+        Self::assert_public_path_lexical(st, candidate)?;
+        if is_symlink {
+            let real = canonicalize_existing_prefix(candidate);
+            Self::assert_public_path_lexical(st, &real)?;
+        }
+        Ok(())
+    }
+
     pub fn assert_public_path(&self, candidate: &Path) -> Result<(), ConfigError> {
         let st = self.snapshot();
+        Self::assert_public_path_lexical(&st, candidate)?;
         let real_candidate = canonicalize_existing_prefix(candidate);
-        for item in [candidate, real_candidate.as_path()] {
-            if is_private_runtime_component(item) {
-                return Err(ConfigError::PrivateRuntimePath);
-            }
-            let env_real = canonicalize_existing_prefix(&st.env_file_path);
-            if paths_equal_case_aware(item, &st.env_file_path) || paths_equal_case_aware(item, &env_real) {
-                return Err(ConfigError::PrivateRuntimePath);
-            }
-            if (st.is_read_only_mode() || st.sensitive_path_guard)
-                && is_sensitive_path(item, dirs::home_dir().as_deref())
-            {
-                return Err(ConfigError::SensitivePath);
-            }
+        if real_candidate != candidate {
+            Self::assert_public_path_lexical(&st, &real_candidate)?;
         }
         Ok(())
     }
@@ -603,11 +652,11 @@ impl RuntimeConfig {
         };
         let normalized = normalize_wsl_path_for_host(&expand_home(raw), &st.allowed_roots);
         let candidate = resolve_against(&st.cwd, &normalized);
-        self.assert_public_path(&candidate)?;
+        Self::assert_public_path_lexical(&st, &candidate)?;
 
         let final_path = if must_exist {
             let real = strip_windows_verbatim_prefix(fs::canonicalize(&candidate)?);
-            self.assert_public_path(&real)?;
+            Self::assert_public_path_lexical(&st, &real)?;
             real
         } else {
             let mut probe = candidate.clone();
@@ -631,28 +680,22 @@ impl RuntimeConfig {
             } else {
                 real_base.join(rel)
             };
-            self.assert_public_path(&joined)?;
+            Self::assert_public_path_lexical(&st, &joined)?;
             joined
         };
 
-        let guide_real = if !st.guide_file_path.as_os_str().is_empty() {
-            Some(canonicalize_existing_prefix(&st.guide_file_path))
-        } else {
-            None
-        };
+        let final_norm = normalize_path_key(&final_path);
         if access_mode == "read"
-            && let Some(ref guide) = guide_real
-            && paths_equal_case_aware(&final_path, guide)
+            && let Some(ref guide_norm) = st.guide_file_real_norm
+            && final_norm == *guide_norm
         {
             return Ok(final_path);
         }
 
-        let inside = st.allowed_roots.iter().any(|root| {
-            let resolved_root = fs::canonicalize(root)
-                .map(strip_windows_verbatim_prefix)
-                .unwrap_or_else(|_| strip_windows_verbatim_prefix(root.clone()));
-            is_path_inside(&resolved_root, &final_path)
-        });
+        let inside = st
+            .allowed_roots_real_norm
+            .iter()
+            .any(|root_norm| is_norm_path_inside(root_norm, &final_norm));
         if !inside {
             return Err(ConfigError::OutsideRoots(final_path.display().to_string()));
         }
@@ -660,43 +703,73 @@ impl RuntimeConfig {
     }
 
     pub fn load_guide_state(&self) -> GuideState {
-        let path = self.snapshot().guide_file_path;
+        let now_ms = current_unix_ms();
+        let path = self.snapshot().guide_file_path.clone();
+        if let Ok(guard) = self.guide_cache.read()
+            && let Some(cached) = guard.as_ref()
+            && cached.path == path
+            && now_ms.saturating_sub(cached.last_check_ms) < 500
+        {
+            return cached.state.clone();
+        }
+
+        let sig = file_sig(&path);
+        if let Ok(mut guard) = self.guide_cache.write()
+            && let Some(cached) = guard.as_mut()
+            && cached.path == path
+            && cached.sig == sig
+        {
+            cached.last_check_ms = now_ms;
+            return cached.state.clone();
+        }
+
         let path_str = path.display().to_string();
-        if !path.is_file() {
-            return GuideState {
+        let state = match sig {
+            None => GuideState {
                 path: path_str,
                 exists: false,
                 rules: Vec::new(),
                 total_rules: 0,
                 truncated: false,
-            };
-        }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return GuideState {
-                path: path_str,
-                exists: true,
-                rules: Vec::new(),
-                total_rules: 0,
-                truncated: false,
-            };
+            },
+            Some(_) => match fs::read_to_string(&path) {
+                Err(_) => GuideState {
+                    path: path_str,
+                    exists: true,
+                    rules: Vec::new(),
+                    total_rules: 0,
+                    truncated: false,
+                },
+                Ok(raw) => {
+                    let all_rules: Vec<String> = raw
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty() && !line.starts_with("<!--"))
+                        .map(|line| line.chars().take(320).collect())
+                        .collect();
+                    let total = all_rules.len();
+                    let cap = 60usize;
+                    let truncated = total > cap;
+                    let rules = all_rules.into_iter().take(cap).collect();
+                    GuideState {
+                        path: path_str,
+                        exists: true,
+                        rules,
+                        total_rules: total,
+                        truncated,
+                    }
+                }
+            },
         };
-        let all_rules: Vec<String> = raw
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with("<!--"))
-            .map(|line| line.chars().take(320).collect())
-            .collect();
-        let total = all_rules.len();
-        let cap = 60usize;
-        let truncated = total > cap;
-        let rules = all_rules.into_iter().take(cap).collect();
-        GuideState {
-            path: path_str,
-            exists: true,
-            rules,
-            total_rules: total,
-            truncated,
+        if let Ok(mut guard) = self.guide_cache.write() {
+            *guard = Some(GuideCache {
+                last_check_ms: now_ms,
+                path,
+                sig,
+                state: state.clone(),
+            });
         }
+        state
     }
 
     pub fn build_server_instructions(&self) -> String {
@@ -923,8 +996,55 @@ pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
+fn cached_home_dir() -> Option<&'static Path> {
+    static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+    HOME.get_or_init(dirs::home_dir).as_deref()
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let norm = strip_windows_verbatim_prefix(normalize_lexical(path));
+    let mut s = norm.to_string_lossy().replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if cfg!(windows) {
+        s.make_ascii_lowercase();
+    }
+    s
+}
+
+fn is_norm_path_inside(root_norm: &str, cand_norm: &str) -> bool {
+    if root_norm == "/" {
+        return cand_norm.starts_with('/');
+    }
+    cand_norm == root_norm
+        || (cand_norm.starts_with(root_norm)
+            && cand_norm.as_bytes().get(root_norm.len()) == Some(&b'/'))
+}
+
+fn recompute_cached_paths(st: &mut ConfigState) {
+    st.env_file_norm = normalize_path_key(&st.env_file_path);
+    st.env_file_real_norm = normalize_path_key(&canonicalize_existing_prefix(&st.env_file_path));
+    st.guide_file_real_norm = if !st.guide_file_path.as_os_str().is_empty() {
+        Some(normalize_path_key(&canonicalize_existing_prefix(&st.guide_file_path)))
+    } else {
+        None
+    };
+    st.allowed_roots_real_norm = st
+        .allowed_roots
+        .iter()
+        .map(|root| {
+            let resolved = fs::canonicalize(root)
+                .map(strip_windows_verbatim_prefix)
+                .unwrap_or_else(|_| strip_windows_verbatim_prefix(root.clone()));
+            normalize_path_key(&resolved)
+        })
+        .collect();
+    st.home_dir_norm = cached_home_dir().map(normalize_path_key);
+}
+
 fn normalize_wsl_path_for_host(input: &str, allowed_roots: &[PathBuf]) -> String {
-    if !cfg!(windows) {
+    if !cfg!(windows) || !input.starts_with("/mnt/") {
         return input.to_string();
     }
     if Path::new(input).exists() {
@@ -1006,38 +1126,22 @@ pub fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
 }
 
 pub fn is_path_inside(root: &Path, candidate: &Path) -> bool {
-    let norm_root = strip_windows_verbatim_prefix(normalize_lexical(root));
-    let norm_cand = strip_windows_verbatim_prefix(normalize_lexical(candidate));
-    if cfg!(windows) {
-        let r = norm_root.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-        let c = norm_cand.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-        if r.len() == 2 && r.ends_with(':') {
-            return c == r || c.starts_with(&format!("{r}\\"));
-        }
-        c == r || c.starts_with(&format!("{r}\\"))
-    } else {
-        norm_cand == norm_root || norm_cand.starts_with(&norm_root)
-    }
-}
-
-fn paths_equal_case_aware(a: &Path, b: &Path) -> bool {
-    let na = strip_windows_verbatim_prefix(normalize_lexical(a));
-    let nb = strip_windows_verbatim_prefix(normalize_lexical(b));
-    if cfg!(windows) {
-        na.to_string_lossy().to_ascii_lowercase() == nb.to_string_lossy().to_ascii_lowercase()
-    } else {
-        na == nb
-    }
+    let root_norm = normalize_path_key(root);
+    let cand_norm = normalize_path_key(candidate);
+    is_norm_path_inside(&root_norm, &cand_norm)
 }
 
 fn is_private_runtime_component(path: &Path) -> bool {
     for comp in path.components() {
-        let lower = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
-        if lower == ".env"
-            || lower.starts_with(".env.")
-            || lower == ".hostmcp-audit"
-            || lower == ".hostmcp-artifacts"
-            || lower == ".hostmcp-logs"
+        let os = comp.as_os_str();
+        let Some(s) = os.to_str() else {
+            continue;
+        };
+        if s.eq_ignore_ascii_case(".env")
+            || (s.len() > 5 && s[..5].eq_ignore_ascii_case(".env."))
+            || s.eq_ignore_ascii_case(".hostmcp-audit")
+            || s.eq_ignore_ascii_case(".hostmcp-artifacts")
+            || s.eq_ignore_ascii_case(".hostmcp-logs")
         {
             return true;
         }
@@ -1045,54 +1149,68 @@ fn is_private_runtime_component(path: &Path) -> bool {
     false
 }
 
-pub fn is_sensitive_path(candidate: &Path, home_dir: Option<&Path>) -> bool {
-    let norm = candidate.to_string_lossy().replace('\\', "/");
-    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
+fn is_sensitive_path_fast(candidate: &Path, home_norm: Option<&str>) -> bool {
+    let raw = candidate.to_string_lossy();
+    let mut prev_seg = String::new();
+    let mut base = String::new();
+    let mut saw_browser_dir = false;
+    let mut count = 0usize;
+
+    for seg in raw.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if count > 0 {
+            if BROWSER_DIR_MARKERS.iter().any(|m| prev_seg.eq_ignore_ascii_case(m)) {
+                saw_browser_dir = true;
+            }
+            if SENSITIVE_DIR_SEGMENTS.iter().any(|m| prev_seg.eq_ignore_ascii_case(m)) {
+                return true;
+            }
+        }
+        prev_seg.clear();
+        prev_seg.push_str(&base);
+        base.clear();
+        base.push_str(seg);
+        count += 1;
+    }
+    if count == 0 {
         return false;
     }
-    let lower: Vec<String> = segments.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let base = lower.last().map(String::as_str).unwrap_or("");
-
-    for seg in &lower {
-        if SENSITIVE_DIR_SEGMENTS.contains(&seg.as_str()) {
-            return true;
-        }
+    if SENSITIVE_DIR_SEGMENTS.iter().any(|m| base.eq_ignore_ascii_case(m)) {
+        return true;
     }
-    if SENSITIVE_FILENAMES.contains(&base) {
+    if SENSITIVE_FILENAMES.iter().any(|m| base.eq_ignore_ascii_case(m)) {
         return true;
     }
     if let Some(dot) = base.rfind('.')
         && dot > 0
-        && SENSITIVE_EXTENSIONS.contains(&&base[dot..])
+        && SENSITIVE_EXTENSIONS.iter().any(|ext| base[dot..].eq_ignore_ascii_case(ext))
     {
         return true;
     }
-    if lower.len() >= 2 && lower[lower.len() - 2] == ".docker" && base == "config.json" {
+    if count >= 2 && prev_seg.eq_ignore_ascii_case(".docker") && base.eq_ignore_ascii_case("config.json") {
         return true;
     }
-    if BROWSER_CREDENTIAL_FILES.contains(&base)
-        && lower[..lower.len() - 1]
-            .iter()
-            .any(|seg| BROWSER_DIR_MARKERS.contains(&seg.as_str()))
-    {
+    if saw_browser_dir && BROWSER_CREDENTIAL_FILES.iter().any(|m| base.eq_ignore_ascii_case(m)) {
         return true;
     }
-    if let Some(home) = home_dir {
-        let home_norm = home.to_string_lossy().replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
-        let cand_lower = norm.to_ascii_lowercase();
-        if cand_lower == home_norm || cand_lower.starts_with(&format!("{home_norm}/")) {
-            let rel = cand_lower[home_norm.len()..].trim_start_matches('/');
+    if let Some(home_prefix) = home_norm {
+        let cand_norm = normalize_path_key(candidate);
+        if is_norm_path_inside(home_prefix, &cand_norm) {
+            let rel = cand_norm[home_prefix.len()..].trim_start_matches('/');
             if !rel.is_empty()
                 && SENSITIVE_HOME_PREFIXES
                     .iter()
-                    .any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
+                    .any(|p| rel == *p || (rel.starts_with(p) && rel.as_bytes().get(p.len()) == Some(&b'/')))
             {
                 return true;
             }
         }
     }
     false
+}
+
+pub fn is_sensitive_path(candidate: &Path, home_dir: Option<&Path>) -> bool {
+    let home_norm = home_dir.map(normalize_path_key);
+    is_sensitive_path_fast(candidate, home_norm.as_deref())
 }
 
 fn resolve_or_create_secret_key(from_env: Option<&String>, artifact_dir: &Path) -> String {
@@ -1211,6 +1329,38 @@ mod tests {
         let ev = rx.try_recv().unwrap();
         assert_eq!(ev.prev_secret, "first-secret");
         assert_eq!(ev.next_secret, "second-secret");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn assert_public_dir_entry_blocks_sensitive_and_tracks_relax_generation() {
+        let tmp = std::env::temp_dir().join(format!("hostmcp-dir-guard-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let env_file = tmp.join(".env");
+        let key_file = tmp.join("server.key");
+        let ok_file = tmp.join("normal.txt");
+        fs::write(&env_file, "SECRET_KEY=abc\n").unwrap();
+        fs::write(&key_file, "key").unwrap();
+        fs::write(&ok_file, "ok").unwrap();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HOSTMCP_ROOTS".into(), tmp.display().to_string());
+        overrides.insert("HOSTMCP_RUNTIME_DIR".into(), tmp.join("rt").display().to_string());
+        let cfg = RuntimeConfig::load(ConfigOptions {
+            cwd: tmp.clone(),
+            env_overrides: overrides,
+            env_file_override: Some(env_file.clone()),
+        });
+        let st = cfg.snapshot();
+        assert!(cfg.assert_public_dir_entry(&st, &env_file, false).is_err());
+        assert!(cfg.assert_public_dir_entry(&st, &key_file, false).is_err());
+        assert!(cfg.assert_public_dir_entry(&st, &ok_file, false).is_ok());
+
+        let gen_before = st.config_generation;
+        assert!(cfg.set_relax_tool_annotations(true));
+        let st_after = cfg.snapshot();
+        assert!(st_after.config_generation > gen_before);
+        assert!(st_after.relax_tool_annotations);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

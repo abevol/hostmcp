@@ -182,7 +182,7 @@ async fn run_one(args: &Value, ctx: &ToolContext) -> Value {
 }
 
 async fn dispatch_screenshot(ctx: &ToolContext, window_id: Option<&str>, app: &str) -> Value {
-    let artifact_dir = ctx.config.snapshot().artifact_dir;
+    let artifact_dir = ctx.config.snapshot().artifact_dir.clone();
     let _ = std::fs::create_dir_all(&artifact_dir);
     let out_file = artifact_dir.join(format!("screenshot-{}.png", uuid::Uuid::new_v4().simple()));
     let res = {

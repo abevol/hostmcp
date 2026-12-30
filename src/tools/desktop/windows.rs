@@ -17,13 +17,17 @@ use tokio::process::Command;
 
 #[cfg(windows)]
 pub fn detect_windows_desktop() -> DesktopAvailability {
-    unsafe extern "system" {
-        fn GetCurrentProcessId() -> u32;
-        fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
-    }
-    let mut session_id: u32 = 0;
-    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) };
-    if ok != 0 && session_id == 0 {
+    static IS_SESSION_ZERO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let is_zero = *IS_SESSION_ZERO.get_or_init(|| {
+        unsafe extern "system" {
+            fn GetCurrentProcessId() -> u32;
+            fn ProcessIdToSessionId(dwProcessId: u32, pSessionId: *mut u32) -> i32;
+        }
+        let mut session_id: u32 = 0;
+        let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) };
+        ok != 0 && session_id == 0
+    });
+    if is_zero {
         DesktopAvailability::Headless {
             reason: "Windows Session 0 (non-interactive service)".into(),
         }

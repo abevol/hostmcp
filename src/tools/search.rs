@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use walkdir::WalkDir;
 
@@ -133,18 +133,20 @@ fn looks_binary_slice(bytes: &[u8]) -> bool {
     sample.contains(&0)
 }
 
-fn search_file_content(path: &Path, re: &Regex, max_snippets: usize) -> Option<Vec<Value>> {
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() > MAX_CONTENT_SCAN_BYTES {
+fn search_file_content(path: &Path, known_len: u64, re: &Regex, max_snippets: usize) -> Option<Vec<Value>> {
+    if known_len > MAX_CONTENT_SCAN_BYTES {
         return None;
     }
     let mut f = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(meta.len().min(MAX_CONTENT_SCAN_BYTES) as usize);
+    let mut buf = Vec::with_capacity(known_len.min(MAX_CONTENT_SCAN_BYTES) as usize);
     (&mut f).take(MAX_CONTENT_SCAN_BYTES).read_to_end(&mut buf).ok()?;
     if looks_binary_slice(&buf) {
         return None;
     }
     let text = String::from_utf8_lossy(&buf);
+    if !re.is_match(&text) {
+        return None;
+    }
     let mut hits = Vec::new();
     for (idx, line) in text.lines().enumerate() {
         if re.is_match(line) {
@@ -158,6 +160,20 @@ fn search_file_content(path: &Path, re: &Regex, max_snippets: usize) -> Option<V
         }
     }
     if hits.is_empty() { None } else { Some(hits) }
+}
+
+fn everything_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(800))
+                .pool_max_idle_per_host(8)
+                .build()
+                .ok()
+        })
+        .as_ref()
 }
 
 async fn try_everything_http(
@@ -180,11 +196,7 @@ async fn try_everything_http(
         ]
     };
 
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_millis(800))
-        .build()
-        .ok()?;
+    let client = everything_http_client()?;
     let scope_q = format!("\"{}\" {}", root.display(), pattern.trim());
     for base in urls {
         let Ok(resp) = client
@@ -350,14 +362,19 @@ impl ToolHandler for SearchFilesTool {
                 && !pattern.is_empty()
                 && let Some(ev_paths) = try_everything_http(&root, pattern, max_results + 50, offset).await
             {
+                let st = ctx.config.snapshot();
                 for p in ev_paths {
-                    if ctx.config.assert_public_path(&p).is_err() {
+                    let Ok(meta) = fs::symlink_metadata(&p) else { continue };
+                    if ctx
+                        .config
+                        .assert_public_dir_entry(&st, &p, meta.file_type().is_symlink())
+                        .is_err()
+                    {
                         continue;
                     }
                     if !crate::core::config::is_path_inside(&root, &p) {
                         continue;
                     }
-                    let Ok(meta) = fs::metadata(&p) else { continue };
                     let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
                     results.push(SearchEntry {
                         path: p,
@@ -376,83 +393,195 @@ impl ToolHandler for SearchFilesTool {
             }
 
             if backend == "rust-walk" {
-                let walker = WalkDir::new(&root)
-                    .max_depth(max_depth)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_entry(|entry| {
-                        if entry.depth() == 0 {
-                            return true;
-                        }
-                        let name = entry.file_name().to_string_lossy();
-                        if !include_hidden && name.starts_with('.') {
-                            return false;
-                        }
-                        if entry.file_type().is_dir() && skip_dirs.contains(&name.to_ascii_lowercase()) {
-                            return false;
-                        }
-                        ctx.config.assert_public_path(entry.path()).is_ok()
-                    });
+                let cfg = ctx.config.clone();
+                let walk_root = root.clone();
+                let walk_file_type = file_type.to_string();
+                let walk_res = tokio::task::spawn_blocking(move || {
+                    let st = cfg.snapshot();
+                    let walker = WalkDir::new(&walk_root)
+                        .max_depth(max_depth)
+                        .follow_links(false)
+                        .into_iter()
+                        .filter_entry(|entry| {
+                            if entry.depth() == 0 {
+                                return true;
+                            }
+                            let name = entry.file_name().to_string_lossy();
+                            if !include_hidden && name.starts_with('.') {
+                                return false;
+                            }
+                            if entry.file_type().is_dir() && skip_dirs.contains(&name.to_ascii_lowercase()) {
+                                return false;
+                            }
+                            cfg.assert_public_dir_entry(&st, entry.path(), entry.file_type().is_symlink())
+                                .is_ok()
+                        });
 
-                for entry in walker.flatten() {
-                    if entry.depth() == 0 {
-                        continue;
-                    }
-                    let path = entry.path();
-                    let is_dir = entry.file_type().is_dir();
-                    if (file_type == "file" && is_dir) || (file_type == "dir" && !is_dir) {
-                        continue;
-                    }
-                    if content_re.is_some() && is_dir {
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if !allow_all_exts && !is_dir {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_default();
-                        if !exts.contains(&ext) {
-                            continue;
+                    if let Some(re) = content_re {
+                        let mut candidates: Vec<(PathBuf, String, u64, i64, i64, i64)> = Vec::new();
+                        for entry in walker.flatten() {
+                            if entry.depth() == 0 {
+                                continue;
+                            }
+                            if entry.file_type().is_dir() {
+                                continue;
+                            }
+                            if walk_file_type == "dir" {
+                                continue;
+                            }
+                            let path = entry.path();
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if !allow_all_exts {
+                                let ext = path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|s| s.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                if !exts.contains(&ext) {
+                                    continue;
+                                }
+                            }
+                            let rel = path.strip_prefix(&walk_root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+                            let Some(score) = matches_name(&name, &rel, &groups, &keywords, case_sensitive) else {
+                                continue;
+                            };
+                            let Ok(meta) = entry.metadata() else { continue };
+                            let mtime_ms = system_time_ms(meta.modified());
+                            let ctime_ms = system_time_ms(meta.created());
+                            if mod_after.is_some_and(|v| mtime_ms < v)
+                                || mod_before.is_some_and(|v| mtime_ms > v)
+                                || cre_after.is_some_and(|v| ctime_ms < v)
+                                || cre_before.is_some_and(|v| ctime_ms > v)
+                            {
+                                continue;
+                            }
+                            if meta.len() > MAX_CONTENT_SCAN_BYTES {
+                                continue;
+                            }
+                            candidates.push((path.to_path_buf(), name, meta.len(), mtime_ms, ctime_ms, score));
                         }
-                    }
-                    let rel = path.strip_prefix(&root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-                    let Some(score) = matches_name(&name, &rel, &groups, &keywords, case_sensitive) else {
-                        continue;
-                    };
-                    let Ok(meta) = entry.metadata() else { continue };
-                    let mtime_ms = system_time_ms(meta.modified());
-                    let ctime_ms = system_time_ms(meta.created());
-                    if mod_after.is_some_and(|v| mtime_ms < v)
-                        || mod_before.is_some_and(|v| mtime_ms > v)
-                        || cre_after.is_some_and(|v| ctime_ms < v)
-                        || cre_before.is_some_and(|v| ctime_ms > v)
-                    {
-                        continue;
-                    }
-                    let matches = if let Some(ref re) = content_re {
-                        match search_file_content(path, re, 5) {
-                            Some(hits) => hits,
-                            None => continue,
+
+                        if candidates.len() >= 32 {
+                            let workers = std::thread::available_parallelism()
+                                .map(|n| n.get())
+                                .unwrap_or(4)
+                                .clamp(2, 8)
+                                .min(candidates.len());
+                            let chunk_size = candidates.len().div_ceil(workers);
+                            let mut out = Vec::new();
+                            std::thread::scope(|scope| {
+                                let mut handles = Vec::with_capacity(workers);
+                                for chunk in candidates.chunks(chunk_size) {
+                                    let re_ref = &re;
+                                    handles.push(scope.spawn(move || {
+                                        let mut local = Vec::new();
+                                        for (path, name, size, mtime_ms, ctime_ms, score) in chunk {
+                                            if let Some(hits) = search_file_content(path, *size, re_ref, 5) {
+                                                local.push(SearchEntry {
+                                                    path: path.clone(),
+                                                    name: name.clone(),
+                                                    is_dir: false,
+                                                    size: *size,
+                                                    mtime_ms: *mtime_ms,
+                                                    ctime_ms: *ctime_ms,
+                                                    score: *score + hits.len() as i64 * 3,
+                                                    matches: hits,
+                                                });
+                                            }
+                                        }
+                                        local
+                                    }));
+                                }
+                                for h in handles {
+                                    if let Ok(local) = h.join() {
+                                        out.extend(local);
+                                        if out.len() >= 5000 {
+                                            out.truncate(5000);
+                                            break;
+                                        }
+                                    }
+                                }
+                            });
+                            out
+                        } else {
+                            let mut out = Vec::new();
+                            for (path, name, size, mtime_ms, ctime_ms, score) in candidates {
+                                if let Some(hits) = search_file_content(&path, size, &re, 5) {
+                                    out.push(SearchEntry {
+                                        path,
+                                        name,
+                                        is_dir: false,
+                                        size,
+                                        mtime_ms,
+                                        ctime_ms,
+                                        score: score + hits.len() as i64 * 3,
+                                        matches: hits,
+                                    });
+                                    if out.len() >= 5000 {
+                                        break;
+                                    }
+                                }
+                            }
+                            out
                         }
                     } else {
-                        Vec::new()
-                    };
-                    results.push(SearchEntry {
-                        path: path.to_path_buf(),
-                        name,
-                        is_dir,
-                        size: if is_dir { 0 } else { meta.len() },
-                        mtime_ms,
-                        ctime_ms,
-                        score: score + matches.len() as i64 * 3,
-                        matches,
-                    });
-                    if results.len() >= 5000 {
-                        break;
+                        let mut out = Vec::new();
+                        for entry in walker.flatten() {
+                            if entry.depth() == 0 {
+                                continue;
+                            }
+                            let path = entry.path();
+                            let is_dir = entry.file_type().is_dir();
+                            if (walk_file_type == "file" && is_dir) || (walk_file_type == "dir" && !is_dir) {
+                                continue;
+                            }
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if !allow_all_exts && !is_dir {
+                                let ext = path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|s| s.to_ascii_lowercase())
+                                    .unwrap_or_default();
+                                if !exts.contains(&ext) {
+                                    continue;
+                                }
+                            }
+                            let rel = path.strip_prefix(&walk_root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+                            let Some(score) = matches_name(&name, &rel, &groups, &keywords, case_sensitive) else {
+                                continue;
+                            };
+                            let Ok(meta) = entry.metadata() else { continue };
+                            let mtime_ms = system_time_ms(meta.modified());
+                            let ctime_ms = system_time_ms(meta.created());
+                            if mod_after.is_some_and(|v| mtime_ms < v)
+                                || mod_before.is_some_and(|v| mtime_ms > v)
+                                || cre_after.is_some_and(|v| ctime_ms < v)
+                                || cre_before.is_some_and(|v| ctime_ms > v)
+                            {
+                                continue;
+                            }
+                            out.push(SearchEntry {
+                                path: path.to_path_buf(),
+                                name,
+                                is_dir,
+                                size: if is_dir { 0 } else { meta.len() },
+                                mtime_ms,
+                                ctime_ms,
+                                score,
+                                matches: Vec::new(),
+                            });
+                            if out.len() >= 5000 {
+                                break;
+                            }
+                        }
+                        out
                     }
-                }
+                })
+                .await;
+                results = match walk_res {
+                    Ok(v) => v,
+                    Err(e) => return error_result(e.to_string(), Some("INTERNAL_ERROR")),
+                };
             }
 
             let asc = sort_order.eq_ignore_ascii_case("asc");

@@ -130,10 +130,71 @@ struct AuthInner {
     csrf_secret_seed: String,
 }
 
+enum SessionsPersistMsg {
+    Dirty,
+}
+
+struct SessionsWriterHandle {
+    tx: Option<std::sync::mpsc::Sender<SessionsPersistMsg>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for SessionsWriterHandle {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn persist_sessions_snapshot(config: &RuntimeConfig, inner: &Arc<Mutex<AuthInner>>) {
+    let path = config.snapshot().artifact_dir.join("mcp-sessions.json");
+    let snapshot = {
+        let Ok(guard) = inner.lock() else { return };
+        guard.sessions.values().cloned().collect::<Vec<_>>()
+    };
+    if snapshot.is_empty() && !path.exists() {
+        return;
+    }
+    let _ = write_json_atomic(&path, &SessionsFile { sessions: snapshot });
+}
+
+fn sessions_writer_loop(
+    config: RuntimeConfig,
+    inner: Arc<Mutex<AuthInner>>,
+    rx: std::sync::mpsc::Receiver<SessionsPersistMsg>,
+) {
+    loop {
+        match rx.recv() {
+            Ok(SessionsPersistMsg::Dirty) => {
+                // Coalesce rapid initialize/remove bursts before flushing to disk.
+                let mut flush_now = false;
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(SessionsPersistMsg::Dirty) => continue,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            flush_now = true;
+                            break;
+                        }
+                    }
+                }
+                persist_sessions_snapshot(&config, &inner);
+                if flush_now {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AuthService {
     config: RuntimeConfig,
     inner: Arc<Mutex<AuthInner>>,
+    sessions_writer: Arc<SessionsWriterHandle>,
 }
 
 #[derive(Debug)]
@@ -292,7 +353,7 @@ impl AuthService {
             csrf_secret_seed: random_token(24),
             ..AuthInner::default()
         };
-        let artifact_dir = config.snapshot().artifact_dir;
+        let artifact_dir = config.snapshot().artifact_dir.clone();
         if let Ok(Some(cf)) = read_json_file::<ClientsFile>(&artifact_dir.join("oauth-clients.json")) {
             let now = now_ms();
             for c in cf.clients {
@@ -324,9 +385,22 @@ impl AuthService {
             }
         }
 
+        let inner = Arc::new(Mutex::new(inner));
+        let (sess_tx, sess_rx) = std::sync::mpsc::channel();
+        let bg_cfg = config.clone();
+        let bg_inner = inner.clone();
+        let sess_join = std::thread::Builder::new()
+            .name("hostmcp-session-writer".into())
+            .spawn(move || sessions_writer_loop(bg_cfg, bg_inner, sess_rx))
+            .ok();
+
         let service = Self {
             config: config.clone(),
-            inner: Arc::new(Mutex::new(inner)),
+            inner,
+            sessions_writer: Arc::new(SessionsWriterHandle {
+                tx: Some(sess_tx),
+                join: sess_join,
+            }),
         };
 
         let svc_clone = service.clone();
@@ -342,7 +416,7 @@ impl AuthService {
     }
 
     pub fn purge_on_secret_rotation(&self) {
-        let artifact_dir = self.config.snapshot().artifact_dir;
+        let artifact_dir = self.config.snapshot().artifact_dir.clone();
         if let Ok(mut guard) = self.inner.lock() {
             guard.grants.clear();
             guard.used_codes.clear();
@@ -365,10 +439,6 @@ impl AuthService {
 
     fn used_codes_path(&self) -> PathBuf {
         self.config.snapshot().artifact_dir.join("oauth-used-codes.json")
-    }
-
-    fn sessions_path(&self) -> PathBuf {
-        self.config.snapshot().artifact_dir.join("mcp-sessions.json")
     }
 
     pub fn is_direct_loopback(&self, headers: &HeaderMap, peer: SocketAddr) -> bool {
@@ -467,7 +537,7 @@ impl AuthService {
         let Some(provided) = self.extract_secret_key(headers, query) else {
             return false;
         };
-        let expected = self.config.snapshot().secret_key;
+        let expected = self.config.snapshot().secret_key.clone();
         !expected.is_empty() && safe_equal(&provided, &expected)
     }
 
@@ -499,7 +569,7 @@ impl AuthService {
             };
         }
         if let Some(bearer) = self.extract_bearer_token(headers) {
-            let expected = self.config.snapshot().secret_key;
+            let expected = self.config.snapshot().secret_key.clone();
             if !expected.is_empty() && safe_equal(&bearer, &expected) {
                 return AuthContext::SecretKey {
                     caller: self.resolve_caller(headers, "bearer-secret"),
@@ -610,7 +680,7 @@ impl AuthService {
 
     pub fn protected_resource_metadata(&self, headers: &HeaderMap) -> serde_json::Value {
         let origin = self.public_origin(headers);
-        let mcp_path = self.config.snapshot().mcp_path;
+        let mcp_path = self.config.snapshot().mcp_path.clone();
         serde_json::json!({
             "resource": format!("{origin}{mcp_path}"),
             "authorization_servers": [origin],
@@ -1024,7 +1094,7 @@ impl AuthService {
             created_at: now,
             expires_at: now + MCP_SESSION_TTL_MS,
         };
-        let snapshot = {
+        {
             let mut guard = self.inner.lock().expect("auth lock poisoned");
             guard.sessions.retain(|_, s| s.expires_at > now);
             while guard.sessions.len() >= MAX_MCP_SESSIONS {
@@ -1032,9 +1102,10 @@ impl AuthService {
                 guard.sessions.remove(&first);
             }
             guard.sessions.insert(sid.clone(), rec);
-            guard.sessions.values().cloned().collect::<Vec<_>>()
-        };
-        let _ = write_json_atomic(&self.sessions_path(), &SessionsFile { sessions: snapshot });
+        }
+        if let Some(ref tx) = self.sessions_writer.tx {
+            let _ = tx.send(SessionsPersistMsg::Dirty);
+        }
         sid
     }
 
@@ -1049,14 +1120,15 @@ impl AuthService {
     }
 
     pub fn remove_mcp_session(&self, session_id: &str) {
-        let snapshot = {
+        {
             let mut guard = self.inner.lock().expect("auth lock poisoned");
             if guard.sessions.remove(session_id).is_none() {
                 return;
             }
-            guard.sessions.values().cloned().collect::<Vec<_>>()
-        };
-        let _ = write_json_atomic(&self.sessions_path(), &SessionsFile { sessions: snapshot });
+        }
+        if let Some(ref tx) = self.sessions_writer.tx {
+            let _ = tx.send(SessionsPersistMsg::Dirty);
+        }
     }
 
     fn sign_csrf(&self, client_id: &str, redirect_uri: &str, state: &str, challenge: &str, scope: &str) -> String {

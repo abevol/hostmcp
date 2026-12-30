@@ -24,11 +24,20 @@ pub async fn run_stdio(registry: ToolRegistry) -> anyhow::Result<()> {
     let pending = Arc::new(AtomicUsize::new(0));
     let drained = Arc::new(Notify::new());
 
+    let write_raw_line = |line: &str| {
+        if let Ok(mut w) = stdout.lock() {
+            let _ = w.write_all(line.as_bytes());
+            let _ = w.write_all(b"\n");
+            let _ = w.flush();
+        }
+    };
+
     let write_frame = |frame: &Value| {
         if let Ok(mut w) = stdout.lock()
             && let Ok(line) = serde_json::to_string(frame)
         {
-            let _ = writeln!(w, "{line}");
+            let _ = w.write_all(line.as_bytes());
+            let _ = w.write_all(b"\n");
             let _ = w.flush();
         }
     };
@@ -71,8 +80,9 @@ pub async fn run_stdio(registry: ToolRegistry) -> anyhow::Result<()> {
                     continue;
                 }
                 pending.fetch_add(1, Ordering::SeqCst);
-                let resp = handle_one(&body, &registry, &auth_ctx).await;
-                if let Some(frame) = resp {
+                if let Some(raw) = handle_one_raw(&body, &registry, &auth_ctx) {
+                    write_raw_line(&raw);
+                } else if let Some(frame) = handle_one(&body, &registry, &auth_ctx).await {
                     write_frame(&frame);
                 }
                 if pending.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -86,6 +96,27 @@ pub async fn run_stdio(registry: ToolRegistry) -> anyhow::Result<()> {
         drained.notified().await;
     }
     Ok(())
+}
+
+fn handle_one_raw(body: &Value, registry: &ToolRegistry, auth_ctx: &AuthContext) -> Option<String> {
+    let method = body.get("method").and_then(|v| v.as_str())?;
+    if method != "tools/list" {
+        return None;
+    }
+    let id = body.get("id")?;
+    if id.is_null() {
+        return None;
+    }
+    registry.config().reload(false);
+    let tools_json = registry.descriptors_json_for(auth_ctx);
+    let id_json = serde_json::to_string(id).ok()?;
+    let mut out = String::with_capacity(tools_json.len() + id_json.len() + 64);
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    out.push_str(&id_json);
+    out.push_str(",\"result\":{\"tools\":");
+    out.push_str(&tools_json);
+    out.push_str("}}");
+    Some(out)
 }
 
 async fn handle_one(body: &Value, registry: &ToolRegistry, auth_ctx: &AuthContext) -> Option<Value> {

@@ -21,10 +21,15 @@ const RESERVED_ENV_KEYS: &[&str] = &[
     "DYLD_INSERT_LIBRARIES",
 ];
 
-fn hostname_str() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown".to_string())
+fn hostname_str() -> &'static str {
+    static HOSTNAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "unknown".to_string())
+        })
+        .as_str()
 }
 
 fn resolve_active_shell(default_shell: &str) -> &'static str {
@@ -34,7 +39,8 @@ fn resolve_active_shell(default_shell: &str) -> &'static str {
             "cmd" => "cmd",
             "gitbash" | "bash" => "gitbash",
             _ => {
-                if which_exists("pwsh.exe") {
+                static HAS_PWSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *HAS_PWSH.get_or_init(|| which_exists("pwsh.exe")) {
                     "pwsh"
                 } else {
                     "powershell"

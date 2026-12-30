@@ -16,10 +16,10 @@ use crate::tools::desktop::DesktopAvailability;
 use chrono::Utc;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio::sync::broadcast;
 
@@ -57,6 +57,22 @@ pub const ORDERED_TOOL_NAMES: &[&str] = &[
     "expose_port",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DescriptorCacheKey {
+    config_generation: u64,
+    is_oauth: bool,
+    show_pin: bool,
+    relax: bool,
+    computer_visible: bool,
+}
+
+#[derive(Clone)]
+struct CachedDescriptors {
+    list: Arc<Vec<Value>>,
+    json: Arc<String>,
+    hash: Arc<String>,
+}
+
 #[derive(Clone)]
 pub struct ToolRegistry {
     config: RuntimeConfig,
@@ -65,6 +81,8 @@ pub struct ToolRegistry {
     port_proxy: PortProxy,
     tools_changed_tx: Arc<broadcast::Sender<()>>,
     tools: Arc<BTreeMap<String, Arc<dyn ToolHandler>>>,
+    base_descriptors: Arc<BTreeMap<String, Value>>,
+    descriptor_cache: Arc<RwLock<HashMap<DescriptorCacheKey, CachedDescriptors>>>,
 }
 
 impl ToolRegistry {
@@ -94,6 +112,11 @@ impl ToolRegistry {
         let comp = desktop::build_computer_tool();
         map.insert("computer".to_string(), comp);
 
+        let mut base_descriptors = BTreeMap::new();
+        for (name, handler) in &map {
+            base_descriptors.insert(name.clone(), handler.descriptor());
+        }
+
         Self {
             config,
             auth,
@@ -101,6 +124,8 @@ impl ToolRegistry {
             port_proxy,
             tools_changed_tx,
             tools: Arc::new(map),
+            base_descriptors: Arc::new(base_descriptors),
+            descriptor_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -116,15 +141,7 @@ impl ToolRegistry {
         desktop::detect_desktop_environment(&self.config)
     }
 
-    fn is_computer_visible(&self) -> bool {
-        let st = self.config.snapshot();
-        if !(st.allow_gui || st.allow_screenshot || st.allow_open) {
-            return false;
-        }
-        self.desktop_availability().is_available()
-    }
-
-    pub fn descriptors_for(&self, auth_ctx: &AuthContext) -> Vec<Value> {
+    fn cached_descriptors_for(&self, auth_ctx: &AuthContext) -> CachedDescriptors {
         let st = self.config.snapshot();
         let is_oauth = matches!(auth_ctx, AuthContext::OAuthBearer { .. }) && st.capabilities().oauth;
         let show_pin = !auth_ctx.is_secret_or_local()
@@ -134,18 +151,40 @@ impl ToolRegistry {
                 auth_ctx,
                 AuthContext::LocalLoopback { .. } | AuthContext::SecretKey { .. } | AuthContext::OAuthBearer { .. }
             );
-        let computer_visible = self.is_computer_visible();
+        let computer_visible = if !(st.allow_gui || st.allow_screenshot || st.allow_open) {
+            false
+        } else {
+            self.desktop_availability().is_available()
+        };
+
+        let key = DescriptorCacheKey {
+            config_generation: st.config_generation,
+            is_oauth,
+            show_pin,
+            relax,
+            computer_visible,
+        };
+        if let Ok(guard) = self.descriptor_cache.read()
+            && let Some(hit) = guard.get(&key)
+        {
+            return hit.clone();
+        }
 
         let mut out = Vec::new();
         for name in ORDERED_TOOL_NAMES {
             if *name == "computer" && !computer_visible {
                 continue;
             }
-            let Some(tool) = self.tools.get(*name) else {
+            let Some(base) = self.base_descriptors.get(*name) else {
                 continue;
             };
-            let mut desc = tool.descriptor();
-            if !show_pin && let Some(props) = desc.get_mut("inputSchema").and_then(|s| s.get_mut("properties")).and_then(|p| p.as_object_mut()) {
+            let mut desc = base.clone();
+            if !show_pin
+                && let Some(props) = desc
+                    .get_mut("inputSchema")
+                    .and_then(|s| s.get_mut("properties"))
+                    .and_then(|p| p.as_object_mut())
+            {
                 props.remove("control_pin");
             }
             if !is_oauth && let Some(obj) = desc.as_object_mut() {
@@ -162,7 +201,9 @@ impl ToolRegistry {
                     ann.insert("destructiveHint".into(), json!(false));
                     ann.insert("openWorldHint".into(), json!(false));
                     obj.insert("annotations".into(), Value::Object(ann));
-                } else if !is_oauth && let Some(ann) = obj.get_mut("annotations").and_then(|v| v.as_object_mut()) {
+                } else if !is_oauth
+                    && let Some(ann) = obj.get_mut("annotations").and_then(|v| v.as_object_mut())
+                {
                     let defaults = [
                         ("readOnlyHint", json!(false)),
                         ("destructiveHint", json!(true)),
@@ -181,15 +222,37 @@ impl ToolRegistry {
             }
             out.push(desc);
         }
-        out
+
+        let json_bytes = serde_json::to_vec(&out).unwrap_or_else(|_| b"[]".to_vec());
+        let mut h = Sha256::new();
+        h.update(&json_bytes);
+        let hash = hex::encode(h.finalize())[..16].to_string();
+        let json_str = String::from_utf8(json_bytes).unwrap_or_else(|_| "[]".to_string());
+        let entry = CachedDescriptors {
+            list: Arc::new(out),
+            json: Arc::new(json_str),
+            hash: Arc::new(hash),
+        };
+        if let Ok(mut guard) = self.descriptor_cache.write() {
+            guard.retain(|k, _| k.config_generation == st.config_generation);
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(key, entry.clone());
+        }
+        entry
+    }
+
+    pub fn descriptors_for(&self, auth_ctx: &AuthContext) -> Vec<Value> {
+        (*self.cached_descriptors_for(auth_ctx).list).clone()
+    }
+
+    pub fn descriptors_json_for(&self, auth_ctx: &AuthContext) -> Arc<String> {
+        self.cached_descriptors_for(auth_ctx).json
     }
 
     pub fn tools_hash(&self, auth_ctx: &AuthContext) -> String {
-        let list = self.descriptors_for(auth_ctx);
-        let bytes = serde_json::to_vec(&list).unwrap_or_default();
-        let mut h = Sha256::new();
-        h.update(bytes);
-        hex::encode(h.finalize())[..16].to_string()
+        (*self.cached_descriptors_for(auth_ctx).hash).clone()
     }
 
     pub async fn call_tool(&self, name: &str, args: Value, auth_ctx: &AuthContext) -> Value {
@@ -197,7 +260,11 @@ impl ToolRegistry {
         let req_bytes = json_byte_len(&args);
         let caller = auth_ctx.caller().map(|c| c.id.clone());
 
-        let result = if name == "computer" && !self.is_computer_visible() {
+        let result = if name == "computer" && !{
+            let st = self.config.snapshot();
+            (st.allow_gui || st.allow_screenshot || st.allow_open)
+                && self.desktop_availability().is_available()
+        } {
             let reason = match self.desktop_availability() {
                 DesktopAvailability::Headless { reason } => {
                     format!("Desktop GUI tool 'computer' is unavailable on this headless host: {reason}")
@@ -259,5 +326,53 @@ impl ToolRegistry {
             error: error_msg,
         });
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::ConfigOptions;
+    use crate::core::types::CallerInfo;
+
+    #[test]
+    fn descriptor_cache_matches_vec_and_invalidates_on_relax_change() {
+        let dir = std::env::temp_dir().join(format!("hostmcp-desc-cache-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ov = BTreeMap::new();
+        ov.insert("HOSTMCP_ROOTS".into(), dir.display().to_string());
+        ov.insert("HOSTMCP_RUNTIME_DIR".into(), dir.join("rt").display().to_string());
+        let cfg = RuntimeConfig::load(ConfigOptions {
+            cwd: dir.clone(),
+            env_overrides: ov,
+            env_file_override: Some(dir.join(".env")),
+        });
+        let st = cfg.snapshot();
+        let audit = AuditLogger::new(&st.audit_dir);
+        let auth = AuthService::new(cfg.clone());
+        let proxy = PortProxy::new(cfg.clone());
+        let (tx, _) = broadcast::channel(8);
+        let reg = ToolRegistry::new(cfg.clone(), auth, audit, proxy, Arc::new(tx));
+        let ctx = AuthContext::LocalLoopback {
+            caller: CallerInfo {
+                id: "loopback".into(),
+                client_name: None,
+                transport: Some("http".into()),
+            },
+        };
+
+        let vec1 = reg.descriptors_for(&ctx);
+        let json1 = reg.descriptors_json_for(&ctx);
+        assert_eq!(serde_json::to_string(&vec1).unwrap(), *json1);
+        let hash1 = reg.tools_hash(&ctx);
+
+        cfg.set_relax_tool_annotations(true);
+        let vec2 = reg.descriptors_for(&ctx);
+        let json2 = reg.descriptors_json_for(&ctx);
+        let hash2 = reg.tools_hash(&ctx);
+        assert_eq!(serde_json::to_string(&vec2).unwrap(), *json2);
+        assert_ne!(hash1, hash2);
+        assert_eq!(vec2[0]["annotations"]["readOnlyHint"], json!(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
