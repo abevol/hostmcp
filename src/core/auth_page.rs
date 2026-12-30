@@ -51,6 +51,18 @@ pub fn render_auth_page_html(p: &AuthPageParams<'_>) -> String {
     } else {
         p.lang.t("Secret Key", "访问密钥", "シークレットキー")
     };
+    let cred_placeholder_attr = if p.use_pin {
+        String::new()
+    } else {
+        format!(
+            " placeholder=\"{}\"",
+            escape_html(p.lang.t(
+                "Secret key or full MCP URL",
+                "输入访问密钥或粘贴完整 MCP 链接",
+                "シークレットキーまたは完全な MCP URL",
+            ))
+        )
+    };
     let approve_label = p.lang.t("Approve", "允许授权", "承認");
     let deny_label = p.lang.t("Deny", "拒绝", "拒否");
     let error_msg = if !p.has_error {
@@ -109,6 +121,7 @@ h1 {{ margin:0 0 8px; font-size:20px; font-weight:600; color:#dfb053; }}
 .badge {{ display:inline-block; padding:2px 8px; border-radius:999px; background:#2e281d; color:#dfb053; border:1px solid #594726; font-size:12px; }}
 label {{ display:block; font-size:13px; margin-bottom:6px; color:#d7cfc0; }}
 input[type=password] {{ width:100%; box-sizing:border-box; padding:10px 12px; border-radius:8px; border:1px solid #3d372d; background:#100f0d; color:#f2ede4; font-size:14px; margin-bottom:14px; }}
+input[type=password]::placeholder {{ color:#6f685c; }}
 input[type=password]:focus {{ outline:none; border-color:#dfb053; }}
 .error {{ margin-bottom:12px; padding:10px 12px; border-radius:8px; background:#3a1e1c; border:1px solid #7c3531; color:#ffb4ae; font-size:13px; }}
 .actions {{ display:flex; gap:10px; }}
@@ -138,7 +151,7 @@ button {{ flex:1; padding:10px 14px; border-radius:8px; font-size:14px; font-wei
 <input type="hidden" name="lang" value="{lang}">
 {csrf_input}
 <label for="pin">{cred_label}</label>
-<input id="pin" name="pin" type="password" autocomplete="off" required>
+<input id="pin" name="pin" type="password" autocomplete="off"{cred_placeholder_attr} required>
 <div class="actions">
 <button class="deny" type="submit" name="approve" value="0" formnovalidate>{deny_label}</button>
 <button class="approve" type="submit" name="approve" value="1">{approve_label}</button>
@@ -166,6 +179,7 @@ button {{ flex:1; padding:10px 14px; border-radius:8px; font-size:14px; font-wei
         scope = escape_html(p.scope),
         csrf_input = csrf_input,
         cred_label = escape_html(cred_label),
+        cred_placeholder_attr = cred_placeholder_attr,
         deny_label = escape_html(deny_label),
         approve_label = escape_html(approve_label),
         server_name = escape_html(p.server_name),

@@ -212,6 +212,18 @@ pub fn safe_equal(a: &str, b: &str) -> bool {
     bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+fn extract_secret_key_from_url(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "secret-key")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub fn pkce_challenge(verifier: &str) -> String {
     let mut h = Sha256::new();
     h.update(verifier.as_bytes());
@@ -837,7 +849,13 @@ impl AuthService {
             } else {
                 st.secret_key.as_str()
             };
-            if provided.is_empty() || expected.is_empty() || !safe_equal(provided, expected) {
+            let matched = !provided.is_empty()
+                && !expected.is_empty()
+                && (safe_equal(provided, expected)
+                    || (!use_pin
+                        && extract_secret_key_from_url(provided)
+                            .is_some_and(|extracted| safe_equal(&extracted, expected))));
+            if !matched {
                 return render_page(403, true, "key");
             }
 
@@ -1241,5 +1259,44 @@ impl AuthService {
         };
         let _ = write_json_atomic(&self.used_codes_path(), &UsedCodesFile { codes: snapshot });
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_secret_key_from_url;
+
+    #[test]
+    fn extracts_secret_key_from_valid_http_urls() {
+        assert_eq!(
+            extract_secret_key_from_url(
+                "https://hostmcp-yuz.xuexiai.app/mcp?secret-key=7a088bd0-2c79-46a6-bd64-9d3f72233a0c"
+            ),
+            Some("7a088bd0-2c79-46a6-bd64-9d3f72233a0c".to_string())
+        );
+        assert_eq!(
+            extract_secret_key_from_url(
+                "  http://127.0.0.1:8788/mcp?foo=1&secret-key=a%2Bb%26c%3Dd#frag "
+            ),
+            Some("a+b&c=d".to_string())
+        );
+        assert_eq!(
+            extract_secret_key_from_url(
+                "https://hostmcp-yuz.xuexiai.app/mcp?secret-key=7cbf515b%2D076b%2D4aed%2D900f%2Dbeddbd5a06bc"
+            ),
+            Some("7cbf515b-076b-4aed-900f-beddbd5a06bc".to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_non_url_missing_empty_or_non_http_schemes() {
+        assert_eq!(extract_secret_key_from_url("7a088bd0-2c79-46a6-bd64-9d3f72233a0c"), None);
+        assert_eq!(extract_secret_key_from_url("https://hostmcp-yuz.xuexiai.app/mcp"), None);
+        assert_eq!(extract_secret_key_from_url("https://hostmcp-yuz.xuexiai.app/mcp?secret-key="), None);
+        assert_eq!(extract_secret_key_from_url("https://hostmcp-yuz.xuexiai.app/mcp?secret-key=%20"), None);
+        assert_eq!(
+            extract_secret_key_from_url("javascript:alert(1)?secret-key=7a088bd0-2c79-46a6-bd64-9d3f72233a0c"),
+            None
+        );
     }
 }
