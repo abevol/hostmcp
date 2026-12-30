@@ -53,6 +53,7 @@ cargo run --release --example benchmark
 | `--json-out <PATH>` | `benchmarks/results.json` | 原始 JSON 统计输出路径 |
 | `--md-out <PATH>` | `benchmarks/RESULTS.md` | Markdown 评测报告输出路径 |
 | `--quick` | 关闭 | 快速冒烟模式，缩减各子项迭代次数 |
+| `--hostmcp-only` | 关闭 | 仅测量 HostMCP 单端指标（含热/冷搜索、重复 `run_shell`、桌面控制与 `stdio` 流水线） |
 
 ## 隔离机制与公平性原则
 

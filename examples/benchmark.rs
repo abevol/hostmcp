@@ -2695,7 +2695,7 @@ fn render_markdown(r: &BenchmarkReport) -> String {
     s.push_str("- **运行时与内存模型**：HostMCP 基于 Rust AOT 编译与 Tokio 多线程运行时，零外部运行时依赖、无 V8 冷启动与 GC 开销，在分发体积、冷启动、常驻内存及高并发 HTTP 吞吐方面具备显著优势。\n");
     if r.tools.search_builtin_filename.p50_speedup >= 1.0 {
         s.push_str(&format!(
-            "- **纯内置文件名搜索**：HostMCP 在 `rust-walk` 模式下已实现零 `canonicalize` 词法安全校验（`assert_public_dir_entry`），纯遍历 p50 达 `{} ms`（LocalMCP-CLI `{} ms`，`{}`）。\n",
+            "- **纯内置文件名搜索**：HostMCP 在 `rust-walk` 模式下使用 `FindFirstFileExW`、根目录一次性词法安全预检（`root_needs_full_lexical_check`）与带 `ReadDirectoryChangesW` 监听的双阶段惰性 `WorkspaceIndex`，纯内置 p50 达 `{} ms`（LocalMCP-CLI `{} ms`，`{}`）。\n",
             fmt_ms(r.tools.search_builtin_filename.hostmcp.p50_ms),
             fmt_ms(r.tools.search_builtin_filename.localmcp.p50_ms),
             fmt_ratio(r.tools.search_builtin_filename.p50_speedup),
@@ -2709,14 +2709,14 @@ fn render_markdown(r: &BenchmarkReport) -> String {
         ));
     }
     s.push_str(&format!(
-        "- **纯内置内容搜索**：LocalMCP-CLI 在 `LOCAL_MCP_DISABLE_FAST_SEARCH=1` 时通过串行异步 `realpath + stat + readFile` 扫描 2,000 个文件，单次耗时逼近 10s 默认预算上限（`DEFAULT_CONTENT_SEARCH_TIMEOUT_MS=10_000`）；HostMCP 使用 `std::thread::scope` 并行扫描与整文件正则预过滤（字面量 `{}` / 正则 `{}`）。\n",
+        "- **纯内置内容搜索**：LocalMCP-CLI 在 `LOCAL_MCP_DISABLE_FAST_SEARCH=1` 时通过串行异步 `realpath + stat + readFile` 扫描 2,000 个文件，单次耗时逼近 10s 默认预算上限（`DEFAULT_CONTENT_SEARCH_TIMEOUT_MS=10_000`）；HostMCP 使用惰性并行三元组倒排索引与热文本缓存（默认预算 `8 MiB`，可通过 `HOSTMCP_INDEX_BUDGET_MB` 调整）配合 `memchr` 与 `regex::bytes` 校验（字面量 `{}` / 正则 `{}`）。\n",
         fmt_ratio(r.tools.search_builtin_content_literal.p50_speedup),
         fmt_ratio(r.tools.search_builtin_content_regex.p50_speedup),
     ));
     s.push_str("- **开箱默认搜索**：HostMCP 与 LocalMCP-CLI 在 `*.rs` 文件名搜索下分别走 `everything-http` 与 `everything` 索引；仓库内容搜索中 LocalMCP-CLI 默认派生外部 `rg.exe`（ripgrep），在小中型仓库下进程创建开销高于 HostMCP 的内置 `rust-walk`。\n");
     if r.protocol.stdio_tools_list_seq.p50_speedup >= 1.0 {
         s.push_str(&format!(
-            "- **Stdio `tools/list`**：HostMCP 通过 `ToolRegistry::descriptors_json_for` 缓存预序列化描述符数组并直接输出原始 JSON 帧，顺序 p50 为 `{} ms`（LocalMCP-CLI `{} ms`，`{}`）。\n",
+            "- **Stdio 与 HTTP `tools/list`**：HostMCP 通过 `EncodedFrame` 缓存预序列化与预 gzip 压缩响应体，结合零拷贝 `RawValue` 信封与并发 `stdio` 流水线输出原始 JSON 帧，顺序 p50 为 `{} ms`（LocalMCP-CLI `{} ms`，`{}`）。\n",
             fmt_ms(r.protocol.stdio_tools_list_seq.hostmcp.p50_ms),
             fmt_ms(r.protocol.stdio_tools_list_seq.localmcp.p50_ms),
             fmt_ratio(r.protocol.stdio_tools_list_seq.p50_speedup),

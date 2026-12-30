@@ -29,34 +29,51 @@ Interactive wizard:
 hostmcp
 ```
 
-Local loopback daemon in read-only mode:
+Local loopback daemon in read-only or read-write mode:
 
 ```bash
-hostmcp --local-only --read-only --root . --daemon
+hostmcp --local-only --read-only -r . -d
+hostmcp --local-only --read-write -r . -d
 ```
 
 Public tunnel daemon with full control:
 
 ```bash
-hostmcp --tunnel auto --full-control --root /srv/project --daemon
+hostmcp --tunnel auto --full-control -r /srv/project -p 8787 -d
 ```
 
 Zero-port stdio MCP transport:
 
 ```bash
-hostmcp stdio --read-only --root .
+hostmcp stdio --read-only -r .
 ```
 
-Lifecycle commands:
+Short flags: `-r`/`--root`, `-p`/`--port`, `-d`/`--daemon`, `-f`/`--foreground`. Pass `--json` globally for machine-readable output on status and ops commands.
+
+Lifecycle and ops commands:
 
 ```bash
-hostmcp status [--profile NAME]
-hostmcp url [--profile NAME]
-hostmcp stop [--profile NAME]
+hostmcp status [--profile NAME] [--json]
+hostmcp url [--profile NAME] [--json]
+hostmcp stop [--profile NAME] [--json]
 hostmcp --resume [--profile NAME]
+hostmcp ps [--json]
+hostmcp doctor [--json]
+hostmcp connect [TARGET] [--apply | --dry-run] [--stdio] [--name NAME] [--profile NAME] [--json]
+hostmcp logs [-n N] [-f] [--profile NAME]
+hostmcp audit [-n N] [-f] [--profile NAME] [--json]
+hostmcp reload [--profile NAME] [--json]
+hostmcp restart [--profile NAME]
+hostmcp rotate-key [--profile NAME] [--json]
+hostmcp completions <bash|zsh|fish|powershell>
+hostmcp ui [--no-open] [--profile NAME]
 hostmcp service install [--profile NAME]
 hostmcp service uninstall [--profile NAME]
 ```
+
+Supported `connect` targets are `claude-desktop`, `claude-code`, `cursor`, `codex`, `vscode`, `windsurf`, `antigravity`, `gemini-cli`, and `print` (default). `--dry-run` is the default; `--apply` backs up the existing config to `<file>.bak` and merges the server entry idempotently.
+
+`hostmcp ui` opens the embedded loopback-only console at `GET /__local_admin/ui` (`#key=...` is stripped via `history.replaceState`); non-loopback requests or spoofed `Host` / `X-Forwarded-For` headers return `404`.
 
 ## Tunnels
 
@@ -69,11 +86,12 @@ Supported `--tunnel` values are `auto`, `local`, `tunnl_gg`, `localhost_run`, `c
 
 ## Tools
 
-- `computer_status`, `hostmcp_info`, `code_diagnostics`
-- `list_directory`, `read_file`, `write_file`, `edit_file`, `apply_patch`, `transfer_file`, `search_files`
-- `run_command`, `run_shell`
+- `computer_status`, `hostmcp_info`, `code_diagnostics` (runs detected `tsc`, `eslint`, `ruff`, `cargo`, `go vet`, and `biome` checks concurrently)
+- `list_directory`, `read_file` (multi-`ranges`, mixed object `paths[]`, parallel batch budget), `write_file`, `edit_file` (nearest-line, EOL, and indent mismatch hints), `apply_patch` (nearest-line hunk hints), `transfer_file`
+- `search_files` (two-stage lazy `WorkspaceIndex` with OS `ReadDirectoryChangesW` watcher and trigram index, `contextLines`, `outputMode`, `respectGitignore`)
+- `run_command`, `run_shell` (`BackgroundJobManager` via `keep_background` and `jobAction`, plus lazy `ShellPool` with 60s idle auto-exit and per-call isolation)
 - `expose_port` (local HTTP/WS proxy and NAT reverse relay under `/p/<token>/` and `/r/<token>`)
-- `computer` (unified desktop control via OS-native commands, zero GUI crate dependencies)
+- `computer` (unified desktop control via native Win32 FFI on Windows with in-memory fast PNG encoding, zero PowerShell subprocesses, and zero GUI crate dependencies)
 
 Desktop control detects headless environments at runtime (Windows Session 0, Linux missing `DISPLAY`/`WAYLAND_DISPLAY`/`HYPRLAND_INSTANCE_SIGNATURE`, macOS without `WindowServer`, or `HOSTMCP_HEADLESS=1` / `HOSTMCP_PRELOGIN_HEADLESS=1`). On headless hosts or when GUI, screenshot, and open permissions are all disabled, `computer` is omitted from `tools/list` and rejected on direct call.
 
@@ -96,35 +114,38 @@ Quick tunnels (`tunnl_gg`, `localhost_run`, `cloudflare_quick`) require `x-secre
 - Bounded JSONL audit logs: `<runtime_dir>/.hostmcp-audit/actions.jsonl`
 - Cross-instance port and tunnel leases: `~/.hostmcp-locks/`
 
-Set `HOSTMCP_HOME` and `HOSTMCP_COORD_DIR` to isolate storage locations.
+Set `HOSTMCP_HOME` and `HOSTMCP_COORD_DIR` to isolate storage locations. Tuning flags: `HOSTMCP_INDEX_BUDGET_MB` (default `8`, `0` disables `WorkspaceIndex`) and `HOSTMCP_SHELL_POOL` (default enabled, `0` disables lazy `ShellPool`).
 
 ## Benchmarks
 
-Full benchmark comparing HostMCP `0.1.0` (`rustc 1.99.1`, optimized working tree based on `2e5d50c`) against LocalMCP-CLI `0.3.1` (`node v24.22.1`, invoked directly via `node bin/cli.js` to exclude Windows `.cmd` wrapper overhead) on Windows 11 Pro (AMD Ryzen 7 5800X, 16 logical threads, 63.9 GiB RAM), with `0` errors across all subtests:
+Full benchmark comparing HostMCP `0.1.0` (`rustc 1.99.1`, commit `f0641a1`) against LocalMCP-CLI `0.3.1` (`node v24.22.1`, invoked directly via `node bin/cli.js` to exclude Windows `.cmd` wrapper overhead) on Windows 11 Pro (AMD Ryzen 7 5800X, 16 logical threads, 63.9 GiB RAM), with `0` errors across all subtests:
 
 | Metric | HostMCP | LocalMCP-CLI | Comparison |
 | :--- | ---: | ---: | ---: |
-| Artifact size / incl. `node.exe` | 5.22 MiB / 5.22 MiB | 31.45 MiB / 121.01 MiB | 6.03x / 23.20x smaller |
+| Artifact size / incl. `node.exe` | 5.22 MiB / 5.22 MiB | 31.45 MiB / 121.01 MiB | 6.03x / 23.19x smaller |
 | File count / runtime deps | 1 / 0 | 4,229 / Node.js >= 24 | Single static binary |
-| CLI `--version` p50 | 36.04 ms | 165.2 ms | 4.58x faster |
-| Stdio cold start to first `read_file` 4KB p50 | 44.63 ms | 1934.7 ms | 43.35x faster |
-| Foreground HTTP `/health` ready p50 | 52.93 ms | 447.7 ms | 8.46x faster |
-| Daemon `start` p50 | 94.66 ms | 638.5 ms | 6.74x faster |
-| Idle Working Set, Stdio / HTTP Daemon | 9.90 / 10.44 MiB | 131.73 / 82.70 MiB | 13.30x / 7.92x lower |
-| Peak Working Set, mixed stress c64 | 28.98 MiB | 118.25 MiB | 4.08x lower |
-| `GET /health` c64 | 61,179 QPS (0.974 ms p50) | 13,048 QPS (4.775 ms p50) | 4.69x QPS |
-| `initialize` c16 | 50,207 QPS (0.297 ms p50) | 240 QPS (65.80 ms p50) | 209.47x QPS |
-| `tools/list` plain c16 | 33,987 QPS (0.426 ms p50) | 2,814 QPS (5.633 ms p50) | 12.08x QPS |
-| `computer_status` c16 | 46,276 QPS (0.319 ms p50) | 39 QPS (412.7 ms p50) | 1196.51x QPS |
-| Stdio `tools/list` seq p50 | 0.120 ms | 0.230 ms | 1.92x faster |
-| `list_directory` flat200 d1 / tree d3 p50 | 2.084 / 12.13 ms | 210.6 / 1149.8 ms | 101.08x / 94.78x faster |
-| Core file ops (`read_file` 4KB / `write_file` 4KB / `edit_file` / `apply_patch`) p50 | 0.375–1.091 ms | 4.590–5.286 ms | 4.78x–12.24x faster |
-| `read_file` batch 20 p50 | 6.511 ms | 66.54 ms | 10.22x faster |
-| `run_command` `hostname` p50 | 41.95 ms | 1045.8 ms | 24.93x faster |
-| Built-in filename search, 2,000 files p50 | 15.69 ms | 536.4 ms | 34.20x faster |
-| Built-in content search, 2,000 files, literal / regex p50 | 43.72 / 45.17 ms | 9336.9 / 9272.3 ms | 213.55x / 205.30x faster |
-| Default repo search, `*.rs` / `ToolRegistry` p50 | 3.344 / 3.397 ms | 257.8 / 180.6 ms | 77.09x / 53.17x faster |
-| Mixed concurrent stress c64 | 13,826 QPS (4.312 ms p50) | 59 QPS (1483.5 ms p50) | 235.10x QPS / 344.07x p50 |
+| CLI `--version` p50 | 34.44 ms | 170.7 ms | 4.96x faster |
+| Stdio cold start to first `read_file` 4KB p50 | 46.14 ms | 2074.9 ms | 44.97x faster |
+| Foreground HTTP `/health` ready p50 | 54.24 ms | 467.1 ms | 8.61x faster |
+| Daemon `start` / `stop` p50 | 94.78 / 45.42 ms | 655.5 / 187.8 ms | 6.92x / 4.13x faster |
+| Idle Working Set, Stdio / HTTP Daemon | 9.43 / 9.94 MiB | 131.50 / 82.99 MiB | 13.95x / 8.35x lower |
+| Peak Working Set, mixed stress c64 | 22.77 MiB | 119.27 MiB | 5.24x lower |
+| `GET /health` c64 | 63,705 QPS (0.954 ms p50) | 12,995 QPS (4.785 ms p50) | 4.90x QPS |
+| `initialize` c16 | 52,025 QPS (0.292 ms p50) | 210 QPS (74.34 ms p50) | 248.26x QPS |
+| `tools/list` plain c16 | 32,521 QPS (0.433 ms p50) | 2,744 QPS (5.653 ms p50) | 11.85x QPS |
+| `tools/list` gzip c16 | 29,019 QPS (0.486 ms p50) | 2,074 QPS (7.238 ms p50) | 13.99x QPS / 14.90x p50 |
+| `computer_status` c16 | 48,479 QPS (0.299 ms p50) | 38 QPS (414.3 ms p50) | 1259.32x QPS |
+| Stdio `tools/list` seq p50 | 0.122 ms | 0.245 ms | 2.01x faster |
+| `list_directory` flat200 d1 / tree d3 p50 | 1.155 / 6.811 ms | 226.2 / 1175.0 ms | 195.77x / 172.52x faster |
+| Core file ops (`read_file` 4KB / `write_file` 4KB / `edit_file` / `apply_patch`) p50 | 0.329–1.107 ms | 4.778–5.769 ms | 5.01x–14.54x faster |
+| `read_file` batch 20 p50 | 1.590 ms | 69.52 ms | 43.71x faster |
+| `run_command` `hostname` p50 | 44.09 ms | 1309.8 ms | 29.70x faster |
+| Built-in filename search, 2,000 files p50 | 1.224 ms | 583.1 ms | 476.49x faster |
+| Built-in content search, 2,000 files, literal / regex p50 | 3.095 / 3.111 ms | 10006.5 / 9599.1 ms | 3233.53x / 3085.74x faster |
+| Default repo search, `*.rs` / `ToolRegistry` p50 | 3.537 / 1.464 ms | 278.5 / 176.9 ms | 78.76x / 120.87x faster |
+| Mixed concurrent stress c64 | 16,031 QPS (3.697 ms p50) | 57 QPS (1543.1 ms p50) | 282.53x QPS / 417.37x p50 |
+
+In 3-round alternating HostMCP-only A/B runs comparing `f0641a1` against `cbdd655` (0 errors across all rounds), native Win32 desktop control improved `computer` `cursor` `274.76 -> 0.155 ms` (`1777.23x`), `windows` `1683.52 -> 1.197 ms` (`1406.80x`), and `screenshot` `354.42 -> 32.67 ms` (`10.85x`); lazy `ShellPool` improved repeated `run_shell` `388.21 -> 5.266 ms` (`73.72x`); concurrent `stdio` improved 8x pipelined RPC `2.994 -> 1.324 ms` (`2.26x`).
 
 See the full report in [benchmarks/RESULTS.md](benchmarks/RESULTS.md), methodology and isolation details in [benchmarks/README.md](benchmarks/README.md), raw data in [benchmarks/results.json](benchmarks/results.json), and runner source in [examples/benchmark.rs](examples/benchmark.rs).
 
@@ -132,6 +153,7 @@ See the full report in [benchmarks/RESULTS.md](benchmarks/RESULTS.md), methodolo
 
 ```bash
 cargo build --release
-cargo run --release --example benchmark -- --quick   # smoke run
-cargo run --release --example benchmark              # full suite
+cargo run --release --example benchmark -- --quick        # smoke run
+cargo run --release --example benchmark -- --hostmcp-only # HostMCP single-side suite
+cargo run --release --example benchmark                   # full suite
 ```
