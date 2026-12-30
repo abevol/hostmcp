@@ -393,6 +393,13 @@ async fn spawn_detached_daemon(
     }
 }
 
+pub fn format_tunnel_mcp_url(origin: &str, secret_key: &str) -> String {
+    format!(
+        "{origin}/mcp?secret-key={}",
+        crate::core::encode_query_component(secret_key)
+    )
+}
+
 async fn run_server(
     cfg: SavedCliConfig,
     profile: &ProfileSlug,
@@ -509,10 +516,7 @@ async fn run_server(
         let url = if local {
             format!("http://127.0.0.1:{bound_port}/mcp")
         } else {
-            format!(
-                "{origin}/mcp?secret-key={}",
-                percent_encoding::utf8_percent_encode(&secret_key, percent_encoding::NON_ALPHANUMERIC)
-            )
+            format_tunnel_mcp_url(origin, &secret_key)
         };
         config.update_network_state(
             bound_port,
@@ -620,10 +624,7 @@ async fn run_server(
             let dev_sup = st.device_id.clone();
             let log_rec = log_file.to_path_buf();
             let on_reconn: crate::tunnel::supervisor::ReconnectCallback = Arc::new(move |prov, orig| {
-                let u = format!(
-                    "{orig}/mcp?secret-key={}",
-                    percent_encoding::utf8_percent_encode(&sk_sup, percent_encoding::NON_ALPHANUMERIC)
-                );
+                let u = format_tunnel_mcp_url(orig, &sk_sup);
                 cfg_sup.update_network_state(bound_port, ConnectionMode::Tunnel, u.clone(), prov.into());
                 let mut saved = orig_cfg.clone();
                 saved.port = bound_port;
@@ -712,5 +713,25 @@ async fn wait_shutdown_signal(notify: Arc<tokio::sync::Notify>) {
     tokio::select! {
         _ = notify.notified() => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_tunnel_mcp_url;
+
+    #[test]
+    fn formats_tunnel_mcp_url_without_encoding_unreserved_chars() {
+        assert_eq!(
+            format_tunnel_mcp_url(
+                "https://hostmcp-yuz.xuexiai.app",
+                "7cbf515b-076b-4aed-900f-beddbd5a06bc"
+            ),
+            "https://hostmcp-yuz.xuexiai.app/mcp?secret-key=7cbf515b-076b-4aed-900f-beddbd5a06bc"
+        );
+        assert_eq!(
+            format_tunnel_mcp_url("https://hostmcp-yuz.xuexiai.app", "a+b&c=d"),
+            "https://hostmcp-yuz.xuexiai.app/mcp?secret-key=a%2Bb%26c%3Dd"
+        );
     }
 }

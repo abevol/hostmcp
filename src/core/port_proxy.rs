@@ -245,7 +245,7 @@ impl PortProxy {
                 Some(format!(
                     "{ws_origin}/r/{}?key={}",
                     entry.token,
-                    percent_encoding::utf8_percent_encode(&entry.relay_key, percent_encoding::NON_ALPHANUMERIC)
+                    crate::core::encode_query_component(&entry.relay_key)
                 ))
             } else {
                 None
@@ -254,7 +254,7 @@ impl PortProxy {
                 Some(format!(
                     "{origin}/r/{}?key={}",
                     entry.token,
-                    percent_encoding::utf8_percent_encode(&entry.relay_key, percent_encoding::NON_ALPHANUMERIC)
+                    crate::core::encode_query_component(&entry.relay_key)
                 ))
             } else {
                 None
