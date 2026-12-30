@@ -381,19 +381,44 @@ pub async fn start_instance(mut cfg: SavedCliConfig, lang: CliLang, lang_raw: &s
             let trimmed = line.trim().to_string();
             if trimmed.is_empty() { None } else { Some(trimmed) }
         };
-        let prompt_opt: Option<crate::tunnel::cloudflare::RootDomainPrompt<'_>> =
-            if std::io::stdin().is_terminal() {
-                Some(&mut prompt_fn)
-            } else {
-                None
+        let mut confirm_fn = |default_label: &str, root_domain: Option<&str>| -> Option<String> {
+            let preview = match root_domain {
+                Some(root) if !root.trim().is_empty() => format!("{default_label}.{root}"),
+                _ => default_label.to_string(),
             };
+            let prompt = match lang {
+                CliLang::Zh => format!("确认子域名 [{preview}]（回车确认，或输入自定义子域/完整域名）: "),
+                CliLang::Ja => format!("サブドメインを確認 [{preview}]（Enter で確定、またはカスタム名を入力）: "),
+                CliLang::En => format!("Confirm subdomain [{preview}] (Enter to confirm, or type custom label/FQDN): "),
+            };
+            let _ = write!(std::io::stderr(), "{prompt}");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            let n = std::io::stdin().read_line(&mut line).ok()?;
+            if n == 0 {
+                return None;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                Some(default_label.to_string())
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let is_tty = std::io::stdin().is_terminal();
+        let prompt_opt: Option<crate::tunnel::cloudflare::RootDomainPrompt<'_>> =
+            if is_tty { Some(&mut prompt_fn) } else { None };
+        let confirm_opt: Option<crate::tunnel::cloudflare::SubdomainConfirmPrompt<'_>> =
+            if is_tty { Some(&mut confirm_fn) } else { None };
         let state = crate::tunnel::cloudflare::ensure_cloudflare_cli_ready(
             &profile_home,
+            profile.as_str(),
             &device_id,
             cfg.cf_hostname.as_deref(),
             cfg.cf_relogin,
             status_cb,
             prompt_opt,
+            confirm_opt,
         )
         .await?;
         cfg.cf_hostname = Some(state.hostname);
@@ -743,6 +768,7 @@ async fn run_server(
         let t_cfg = TunnelConfig {
             provider: cfg.tunnel,
             coord_dir: coord_dir.clone(),
+            profile: profile.as_str().to_string(),
             instance_id: instance_id.clone(),
             device_id: st.device_id.clone(),
             cf_token: cfg.cf_token.clone(),

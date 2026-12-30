@@ -32,6 +32,8 @@ const ORIGIN_CERT_BEGIN: &str = "-----BEGIN ARGO TUNNEL TOKEN-----";
 const ORIGIN_CERT_END: &str = "-----END ARGO TUNNEL TOKEN-----";
 
 pub type RootDomainPrompt<'a> = &'a mut (dyn FnMut(&str) -> Option<String> + Send);
+pub type SubdomainConfirmPrompt<'a> =
+    &'a mut (dyn FnMut(&str, Option<&str>) -> Option<String> + Send);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -165,7 +167,15 @@ pub fn sanitize_cf_label(raw: &str) -> String {
     }
 }
 
-pub fn default_cf_subdomain(device_id: &str) -> String {
+pub fn default_cf_subdomain(profile: &str, device_id: &str) -> String {
+    let prof = profile.trim();
+    if !prof.is_empty() && !prof.eq_ignore_ascii_case("default") {
+        let label = sanitize_cf_label(prof);
+        if label == "mcp" || label.starts_with("mcp-") {
+            return label;
+        }
+        return sanitize_cf_label(&format!("mcp-{label}"));
+    }
     let trimmed = device_id.trim();
     if trimmed.is_empty() {
         "mcp".into()
@@ -768,13 +778,16 @@ fn state_matches_request(state: &CloudflareCliState, zone_id: &str, requested: O
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn ensure_cloudflare_cli_ready(
     home_dir: &Path,
+    profile: &str,
     device_id: &str,
     requested_hostname: Option<&str>,
     force_relogin: bool,
     on_status: Arc<dyn Fn(&str) + Send + Sync>,
     prompt_root_domain: Option<RootDomainPrompt<'_>>,
+    confirm_subdomain: Option<SubdomainConfirmPrompt<'_>>,
 ) -> Result<CloudflareCliState, String> {
     let bin = ensure_cloudflared(home_dir).await?;
     let cf_dir = cloudflare_dir(home_dir);
@@ -789,7 +802,7 @@ pub async fn ensure_cloudflare_cli_ready(
         let _ = fs::remove_file(&state_path);
     }
 
-    let requested = normalize_cf_host_input(requested_hostname);
+    let mut requested = normalize_cf_host_input(requested_hostname);
     let existing_state = if force_relogin {
         None
     } else {
@@ -814,7 +827,25 @@ pub async fn ensure_cloudflare_cli_ready(
         .map_err(|e| format!("Failed to read {}: {e}", cert_path.display()))?;
     let cert = parse_origin_cert_token(&pem)?;
 
-    let preferred_name = default_cf_subdomain(device_id);
+    let preferred_name = default_cf_subdomain(profile, device_id);
+    let known_root = existing_state
+        .as_ref()
+        .filter(|st| st.zone_id == cert.zone_id && !st.root_domain.trim().is_empty())
+        .map(|st| st.root_domain.clone());
+    let resolved_root = match known_root {
+        Some(r) => Some(r),
+        None => fetch_zone_name(&cert).await,
+    };
+
+    if requested.is_none()
+        && let Some(confirm_fn) = confirm_subdomain
+    {
+        let Some(input) = confirm_fn(&preferred_name, resolved_root.as_deref()) else {
+            return Err("Cloudflare tunnel setup cancelled.".into());
+        };
+        requested = normalize_cf_host_input(Some(&input));
+    }
+
     let (tunnel_id, tunnel_name, cred_path) = ensure_named_tunnel(
         &bin,
         &cf_dir,
@@ -838,14 +869,6 @@ pub async fn ensure_cloudflare_cli_ready(
             let label = opt_label
                 .map(sanitize_cf_label)
                 .unwrap_or_else(|| preferred_name.clone());
-            let known_root = existing_state
-                .as_ref()
-                .filter(|st| st.zone_id == cert.zone_id && !st.root_domain.trim().is_empty())
-                .map(|st| st.root_domain.clone());
-            let resolved_root = match known_root {
-                Some(r) => Some(r),
-                None => fetch_zone_name(&cert).await,
-            };
 
             if let Some(root) = resolved_root {
                 let fqdn = format!("{label}.{root}");
@@ -1153,10 +1176,12 @@ pub async fn start_cloudflare_auth(
 
     let state = ensure_cloudflare_cli_ready(
         home_dir,
+        &cfg.profile,
         &cfg.device_id,
         cfg.cf_hostname.as_deref(),
         cfg.cf_relogin,
         on_status,
+        None,
         None,
     )
     .await?;
@@ -1357,13 +1382,18 @@ mod tests {
 
     #[test]
     fn sanitize_and_normalize_helpers() {
-        let sub = default_cf_subdomain("windows_ab12_cd");
+        assert_eq!(default_cf_subdomain("work", "windows_ab12_cd"), "mcp-work");
+        assert_eq!(default_cf_subdomain("My_PC", "windows_ab12_cd"), "mcp-my-pc");
+        assert_eq!(default_cf_subdomain("mcp-lab", "windows_ab12_cd"), "mcp-lab");
+        assert_eq!(default_cf_subdomain("mcp", "windows_ab12_cd"), "mcp");
+
+        let sub = default_cf_subdomain("", "windows_ab12_cd");
         assert!(sub.starts_with("mcp-"));
         assert_eq!(sub.len(), 10);
         assert!(sub[4..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-        assert_eq!(sub, default_cf_subdomain("windows_ab12_cd"));
-        assert_ne!(sub, default_cf_subdomain("windows_ef34_gh"));
-        assert_eq!(default_cf_subdomain(""), "mcp");
+        assert_eq!(sub, default_cf_subdomain("default", "windows_ab12_cd"));
+        assert_ne!(sub, default_cf_subdomain("", "windows_ef34_gh"));
+        assert_eq!(default_cf_subdomain("", ""), "mcp");
         assert_eq!(
             normalize_cf_host_input(Some("  HTTPS://MCP.Example.COM/ ")).as_deref(),
             Some("mcp.example.com")

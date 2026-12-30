@@ -21,6 +21,7 @@ use tokio::sync::watch;
 pub struct TunnelConfig {
     pub provider: TunnelProvider,
     pub coord_dir: PathBuf,
+    pub profile: String,
     pub instance_id: String,
     pub device_id: String,
     pub cf_token: Option<String>,
@@ -416,6 +417,7 @@ mod tests {
         TunnelConfig {
             provider: TunnelProvider::Auto,
             coord_dir: PathBuf::from("."),
+            profile: String::new(),
             instance_id: "cli".into(),
             device_id: "windows_abcd".into(),
             cf_token: None,

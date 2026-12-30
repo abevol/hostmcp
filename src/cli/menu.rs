@@ -129,9 +129,29 @@ pub fn run_menu_with_status<R: BufRead, W: Write>(
                             && st.hostname.contains('.')
                             && std::path::Path::new(&st.credentials_file).is_file()
                     });
+                let default_sub = if !profile_slug.is_empty() {
+                    crate::tunnel::cloudflare::default_cf_subdomain(profile_slug.as_str(), "")
+                } else {
+                    let device_id = crate::core::config::resolve_or_create_device_id(
+                        &profile_home.join(".hostmcp-artifacts"),
+                        crate::core::config::current_platform(),
+                        &profile_slug.instance_id("cli"),
+                    );
+                    crate::tunnel::cloudflare::default_cf_subdomain("", &device_id)
+                };
+                let confirm_prompt = match lang {
+                    CliLang::Zh => format!("确认子域或完整域名 [{default_sub}]（回车确认，或输入自定义子域，0 返回）: "),
+                    CliLang::Ja => format!("サブドメインまたは FQDN を確認 [{default_sub}]（Enter で確定、0 で戻る）: "),
+                    CliLang::En => format!("Confirm subdomain or FQDN [{default_sub}] (Enter to confirm, 0 to back): "),
+                };
 
                 let _ = writeln!(writer, "{}", lang.t("Cloudflare Tunnel", "Cloudflare 隧道", "Cloudflare トンネル"));
-                let (relogin_idx, manual_idx) = if let Some(ref st) = existing {
+                let (change_sub_idx, relogin_idx, manual_idx) = if let Some(ref st) = existing {
+                    let domain_label = if !st.root_domain.trim().is_empty() {
+                        st.root_domain.as_str()
+                    } else {
+                        st.hostname.as_str()
+                    };
                     let _ = writeln!(
                         writer,
                         "  1. {}{}",
@@ -146,6 +166,15 @@ pub fn run_menu_with_status<R: BufRead, W: Write>(
                         writer,
                         "  2. {}",
                         lang.t(
+                            &format!("Change subdomain ({domain_label})"),
+                            &format!("修改子域名（{domain_label}）"),
+                            &format!("サブドメインを変更（{domain_label}）"),
+                        )
+                    );
+                    let _ = writeln!(
+                        writer,
+                        "  3. {}",
+                        lang.t(
                             "Re-login / switch Cloudflare domain",
                             "重新登录或切换 Cloudflare 主域名",
                             "再ログイン / Cloudflare ドメイン切り替え",
@@ -153,14 +182,14 @@ pub fn run_menu_with_status<R: BufRead, W: Write>(
                     );
                     let _ = writeln!(
                         writer,
-                        "  3. {}",
+                        "  4. {}",
                         lang.t(
                             "Manual Zero Trust Token",
                             "手动输入 Zero Trust Token",
                             "Zero Trust Token を手動入力",
                         )
                     );
-                    (Some(2usize), 3usize)
+                    (Some(2usize), Some(3usize), 4usize)
                 } else {
                     let _ = writeln!(
                         writer,
@@ -181,7 +210,7 @@ pub fn run_menu_with_status<R: BufRead, W: Write>(
                             "Zero Trust Token を手動入力",
                         )
                     );
-                    (None, 2usize)
+                    (None, None, 2usize)
                 };
                 let _ = writeln!(writer, "  0. {back}");
                 let prompt = format!("{} [1]: ", lang.t("Choose", "选择", "選択"));
@@ -201,38 +230,31 @@ pub fn run_menu_with_status<R: BufRead, W: Write>(
                         cfg.cf_relogin = false;
                         stage = Stage::Run;
                     } else {
-                        let Some(host) = read_line_trimmed(
-                            reader,
-                            writer,
-                            lang.t(
-                                "Subdomain or FQDN (optional, Enter for auto, 0 to back): ",
-                                "子域或完整域名（选填，回车自动生成，0 返回）: ",
-                                "サブドメインまたは FQDN（任意、Enter で自動生成、0 で戻る）: ",
-                            ),
-                        ) else {
+                        let Some(host) = read_line_trimmed(reader, writer, &confirm_prompt) else {
                             return MenuOutcome::Cancel;
                         };
                         if host == "0" { continue; }
                         cfg.cf_token = None;
-                        cfg.cf_hostname = if host.is_empty() { None } else { Some(host) };
+                        cfg.cf_hostname = Some(if host.is_empty() { default_sub } else { host });
                         cfg.cf_relogin = false;
                         stage = Stage::Run;
                     }
-                } else if Some(n) == relogin_idx {
-                    let Some(host) = read_line_trimmed(
-                        reader,
-                        writer,
-                        lang.t(
-                            "Subdomain or FQDN (optional, Enter for auto, 0 to back): ",
-                            "子域或完整域名（选填，回车自动生成，0 返回）: ",
-                            "サブドメインまたは FQDN（任意、Enter で自動生成、0 で戻る）: ",
-                        ),
-                    ) else {
+                } else if Some(n) == change_sub_idx {
+                    let Some(host) = read_line_trimmed(reader, writer, &confirm_prompt) else {
                         return MenuOutcome::Cancel;
                     };
                     if host == "0" { continue; }
                     cfg.cf_token = None;
-                    cfg.cf_hostname = if host.is_empty() { None } else { Some(host) };
+                    cfg.cf_hostname = Some(if host.is_empty() { default_sub } else { host });
+                    cfg.cf_relogin = false;
+                    stage = Stage::Run;
+                } else if Some(n) == relogin_idx {
+                    let Some(host) = read_line_trimmed(reader, writer, &confirm_prompt) else {
+                        return MenuOutcome::Cancel;
+                    };
+                    if host == "0" { continue; }
+                    cfg.cf_token = None;
+                    cfg.cf_hostname = Some(if host.is_empty() { default_sub } else { host });
                     cfg.cf_relogin = true;
                     stage = Stage::Run;
                 } else if n == manual_idx {
@@ -485,15 +507,31 @@ mod tests {
 
     #[test]
     fn cf_auth_menu_supports_cli_auto_setup_and_manual_token() {
-        let prof = format!("cf-menu-test-{}", uuid::Uuid::new_v4().simple());
-        // Main: 2 (Custom) -> Mode: 1 (Read) -> Root: 2 (CWD) -> Tunnel: 6 (cloudflare_auth) -> CfAuth: 1 (CLI auto) -> Enter (auto host) -> Run: 1 (Daemon)
+        let prof = format!("cf-menu-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        let expected_sub = format!("mcp-{prof}");
+        // Main: 2 (Custom) -> Mode: 1 (Read) -> Root: 2 (CWD) -> Tunnel: 6 (cloudflare_auth) -> CfAuth: 1 (CLI auto) -> Enter (confirm default) -> Run: 1 (Daemon)
         let mut reader = Cursor::new("2\n1\n2\n6\n1\n\n1\n");
         let mut out = Vec::new();
         match run_menu(base_cfg(&prof), CliLang::En, false, &mut reader, &mut out) {
             MenuOutcome::Start(cfg) => {
                 assert_eq!(cfg.tunnel, TunnelProvider::CloudflareAuth);
                 assert!(cfg.cf_token.is_none());
-                assert!(cfg.cf_hostname.is_none());
+                assert_eq!(cfg.cf_hostname.as_deref(), Some(expected_sub.as_str()));
+                assert!(!cfg.cf_relogin);
+            }
+            _ => panic!("expected Start"),
+        }
+        let printed = String::from_utf8_lossy(&out);
+        assert!(printed.contains(&format!("[{expected_sub}]")));
+
+        // Custom subdomain override: CfAuth: 1 -> mybox -> Run: 1
+        let mut reader_custom = Cursor::new("2\n1\n2\n6\n1\nmybox\n1\n");
+        let mut out_custom = Vec::new();
+        match run_menu(base_cfg(&prof), CliLang::En, false, &mut reader_custom, &mut out_custom) {
+            MenuOutcome::Start(cfg) => {
+                assert_eq!(cfg.tunnel, TunnelProvider::CloudflareAuth);
+                assert!(cfg.cf_token.is_none());
+                assert_eq!(cfg.cf_hostname.as_deref(), Some("mybox"));
                 assert!(!cfg.cf_relogin);
             }
             _ => panic!("expected Start"),
