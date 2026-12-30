@@ -4,6 +4,49 @@ Single-binary, zero-runtime-dependency host MCP server and tunnel daemon written
 
 HostMCP exposes guarded filesystem, search, patch, command execution, port preview, and optional desktop control tools over Streamable HTTP and stdio. A standalone Go `tsnet` sidecar under `tools/tsfunnel/` provides Tailscale Funnel support without external runtime downloads.
 
+## Install
+
+Prebuilt releases include both `hostmcp` and the optional `hostmcp-tsfunnel` sidecar for Windows, macOS, and Linux (`x86_64` and `arm64`).
+
+Scoop (Windows):
+
+```powershell
+scoop bucket add abevol https://github.com/abevol/scoop-bucket
+scoop install abevol/hostmcp
+```
+
+Homebrew (macOS / Linux):
+
+```bash
+brew tap abevol/tap
+brew install hostmcp
+```
+
+WinGet (Windows, once submitted to `microsoft/winget-pkgs`):
+
+```powershell
+winget install abevol.HostMCP
+```
+
+Shell / PowerShell installers:
+
+```bash
+curl -fsSL https://github.com/abevol/hostmcp/releases/latest/download/install.sh | sh
+```
+
+```powershell
+irm https://github.com/abevol/hostmcp/releases/latest/download/install.ps1 | iex
+```
+
+Rust (`cargo-binstall` downloads the prebuilt `hostmcp` binary; `cargo install` builds only the Rust binary without `hostmcp-tsfunnel`):
+
+```bash
+cargo binstall hostmcp
+cargo install hostmcp
+```
+
+Direct archives, `.mcpb` bundles, and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/abevol/hostmcp/releases).
+
 ## Build
 
 Requires Rust (`edition = 2024`, tested with `rustc 1.99.1`). Building the optional `tailscale_funnel` sidecar requires Go 1.27+.

@@ -1,0 +1,408 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag to build (e.g. v0.1.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and render manifests without publishing"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate version tag
+    runs-on: ubuntu-22.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+            if [ "$INPUT_DRY_RUN" = "false" ]; then
+              publish="true"
+            else
+              publish="false"
+            fi
+          else
+            tag="$REF_NAME"
+            publish="true"
+          fi
+          python packaging/release_tools.py verify-version --tag "$tag"
+          version="${tag#v}"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: zip
+            bin_ext: ".exe"
+            goos: windows
+            goarch: amd64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            ext: zip
+            bin_ext: ".exe"
+            goos: windows
+            goarch: arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            ext: tar.gz
+            bin_ext: ""
+            goos: darwin
+            goarch: amd64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            ext: tar.gz
+            bin_ext: ""
+            goos: darwin
+            goarch: arm64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            ext: tar.gz
+            bin_ext: ""
+            goos: linux
+            goarch: amd64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin_ext: ""
+            goos: linux
+            goarch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/tsfunnel/go.mod
+          cache-dependency-path: tools/tsfunnel/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build hostmcp (Rust)
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build hostmcp-tsfunnel (Go)
+        working-directory: tools/tsfunnel
+        shell: pwsh
+        if: runner.os == 'Windows'
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build -trimpath -ldflags="-s -w" -o "hostmcp-tsfunnel${{ matrix.bin_ext }}" .
+
+      - name: Build hostmcp-tsfunnel (Go)
+        working-directory: tools/tsfunnel
+        shell: bash
+        if: runner.os != 'Windows'
+        env:
+          CGO_ENABLED: "0"
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build -trimpath -ldflags="-s -w" -o "hostmcp-tsfunnel${{ matrix.bin_ext }}" .
+
+      - name: Package release archive and MCPB (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target\$env:TARGET\release\hostmcp.exe"
+          $sidecar = "tools\tsfunnel\hostmcp-tsfunnel.exe"
+          & $bin --version
+
+          $stage = "stage\$env:TARGET"
+          $comp = "$stage\completions"
+          New-Item -ItemType Directory -Path $comp, "dist" -Force | Out-Null
+          Copy-Item $bin "$stage\hostmcp.exe"
+          Copy-Item $sidecar "$stage\hostmcp-tsfunnel.exe"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+          Copy-Item "README.md" "$stage\README.md"
+
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          foreach ($entry in @(
+            @{ shell = "bash"; file = "hostmcp.bash" },
+            @{ shell = "zsh"; file = "_hostmcp" },
+            @{ shell = "fish"; file = "hostmcp.fish" },
+            @{ shell = "powershell"; file = "hostmcp.ps1" }
+          )) {
+            $text = (& $bin completions $entry.shell) -join "`n"
+            [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $comp) $entry.file), "$text`n", $utf8NoBom)
+          }
+
+          $archive = "dist\hostmcp-v$env:VERSION-$env:TARGET.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $archive -Force
+          $mcpb = "dist\hostmcp-v$env:VERSION-$env:TARGET.mcpb"
+          python packaging/release_tools.py build-mcpb --version "$env:VERSION" --target "$env:TARGET" --binary "$bin" --repo "$env:REPO" --out "$mcpb"
+
+      - name: Package release archive and MCPB (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/hostmcp"
+          sidecar="tools/tsfunnel/hostmcp-tsfunnel"
+          "$bin" --version
+
+          stage="stage/${TARGET}"
+          comp="${stage}/completions"
+          mkdir -p "$comp" dist
+          cp "$bin" "${stage}/hostmcp"
+          cp "$sidecar" "${stage}/hostmcp-tsfunnel"
+          chmod 755 "${stage}/hostmcp" "${stage}/hostmcp-tsfunnel"
+          cp LICENSE "${stage}/LICENSE"
+          cp README.md "${stage}/README.md"
+
+          "$bin" completions bash > "${comp}/hostmcp.bash"
+          "$bin" completions zsh > "${comp}/_hostmcp"
+          "$bin" completions fish > "${comp}/hostmcp.fish"
+          "$bin" completions powershell > "${comp}/hostmcp.ps1"
+
+          archive="dist/hostmcp-v${VERSION}-${TARGET}.tar.gz"
+          tar -czf "$archive" -C "$stage" .
+          mcpb="dist/hostmcp-v${VERSION}-${TARGET}.mcpb"
+          python packaging/release_tools.py build-mcpb --version "$VERSION" --target "$TARGET" --binary "$bin" --repo "$REPO" --out "$mcpb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release and manifests
+    needs: [validate, build]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate checksums and manifests
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            sha256sum *.zip *.tar.gz *.mcpb | sort -k2 > SHA256SUMS.txt
+          )
+          python packaging/release_tools.py render-manifests \
+            --version "$VERSION" \
+            --repo "$REPO" \
+            --checksums dist/SHA256SUMS.txt \
+            --out-dir manifests
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-manifests
+          path: manifests/**
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.validate.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+          cp manifests/server.json dist/server.json
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "$TAG" --generate-notes
+          fi
+
+  publish-homebrew:
+    name: Update Homebrew Tap
+    needs: [validate, release]
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: manifests
+      - name: Push Formula/hostmcp.rb
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "Skipped Homebrew Tap update: TAP_GITHUB_TOKEN is not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${OWNER}/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          cp manifests/hostmcp.rb tap/Formula/hostmcp.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/hostmcp.rb
+          if git diff --staged --quiet; then
+            echo "Homebrew Formula already up to date for v${VERSION}." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git commit -m "hostmcp ${VERSION}"
+          git push origin HEAD:main
+
+  publish-scoop:
+    name: Update Scoop Bucket
+    needs: [validate, release]
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: manifests
+      - name: Push bucket/hostmcp.json
+        shell: bash
+        env:
+          SCOOP_TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN || secrets.TAP_GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SCOOP_TOKEN" ]; then
+            echo "Skipped Scoop Bucket update: neither SCOOP_BUCKET_TOKEN nor TAP_GITHUB_TOKEN is configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git clone "https://x-access-token:${SCOOP_TOKEN}@github.com/${OWNER}/scoop-bucket.git" bucket-repo
+          mkdir -p bucket-repo/bucket
+          cp manifests/hostmcp.json bucket-repo/bucket/hostmcp.json
+          cd bucket-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/hostmcp.json
+          if git diff --staged --quiet; then
+            echo "Scoop manifest already up to date for v${VERSION}." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git commit -m "hostmcp: Update to version ${VERSION}"
+          git push origin HEAD:main
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [validate, release]
+    if: needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish crate
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "Skipped crates.io publish: CARGO_REGISTRY_TOKEN is not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cargo publish --locked
+
+  publish-mcp-registry:
+    name: Publish to Official MCP Registry
+    needs: [validate, release]
+    if: github.event_name == 'push' && needs.validate.outputs.publish == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.61
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: manifests
+      - uses: sigstore/cosign-installer@v3
+      - name: Download and verify mcp-publisher
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          curl --fail --location --silent --show-error --output "$archive" "${base_url}/${archive}"
+          curl --fail --location --silent --show-error --output "${archive}.sigstore.json" "${base_url}/${archive}.sigstore.json"
+          cosign verify-blob \
+            --bundle "${archive}.sigstore.json" \
+            --certificate-identity-regexp "https://github.com/modelcontextprotocol/registry/.github/workflows/.+" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar -xzf "$archive" mcp-publisher
+          chmod +x mcp-publisher
+      - name: Validate and publish server.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp manifests/server.json ./server.json
+          ./mcp-publisher validate server.json
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

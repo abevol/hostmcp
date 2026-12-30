@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.abevol/hostmcp",
+  "title": "HostMCP",
+  "description": "Single-binary host MCP server for files, search, shell, tunnels, and desktop.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/abevol/hostmcp",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/abevol/hostmcp"
+}

@@ -4,6 +4,26 @@ version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Single-binary host MCP server and tunnel daemon with zero runtime dependencies."
+readme = "README.md"
+homepage = "https://github.com/abevol/hostmcp"
+repository = "https://github.com/abevol/hostmcp"
+documentation = "https://github.com/abevol/hostmcp#readme"
+keywords = ["mcp", "cli", "daemon", "tunnel", "ai"]
+categories = ["command-line-utilities", "development-tools", "network-programming"]
+exclude = ["/.github/", "/benchmarks/", "/packaging/", "/scripts/", "/tools/", "/server.json"]
+
+[package.metadata.binstall]
+pkg-url = "{repo}/releases/download/v{version}/{name}-v{version}-{target}.tar.gz"
+bin-dir = "{bin}{binary-ext}"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{repo}/releases/download/v{version}/{name}-v{version}-{target}.zip"
+pkg-fmt = "zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "{repo}/releases/download/v{version}/{name}-v{version}-{target}.zip"
+pkg-fmt = "zip"
 
 [[bin]]
 name = "hostmcp"
