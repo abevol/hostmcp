@@ -666,10 +666,36 @@ mod tests {
 
     #[test]
     fn parses_interactive_and_non_interactive_start() {
+        assert!(matches!(
+            parse_from(["hostmcp"]).unwrap(),
+            ParsedCommand::Start { interactive: true, .. }
+        ));
+        assert!(matches!(
+            parse_from(["hostmcp", "--profile", "work"]).unwrap(),
+            ParsedCommand::Start { interactive: true, .. }
+        ));
         match parse_from(["hostmcp", "--lang", "zh"]).unwrap() {
             ParsedCommand::Start { interactive, opts } => {
                 assert!(interactive);
                 assert_eq!(opts.lang, CliLang::Zh);
+            }
+            _ => panic!("expected Start"),
+        }
+        assert!(matches!(
+            parse_from(["hostmcp", "start"]).unwrap(),
+            ParsedCommand::Start { interactive: false, .. }
+        ));
+        match parse_from(["hostmcp", "--tunnel", "cloudflare_auth"]).unwrap() {
+            ParsedCommand::Start { interactive, opts } => {
+                assert!(!interactive);
+                assert_eq!(opts.tunnel, Some(TunnelProvider::CloudflareAuth));
+            }
+            _ => panic!("expected Start"),
+        }
+        match parse_from(["hostmcp", "start", "--tunnel", "cloudflare_auth"]).unwrap() {
+            ParsedCommand::Start { interactive, opts } => {
+                assert!(!interactive);
+                assert_eq!(opts.tunnel, Some(TunnelProvider::CloudflareAuth));
             }
             _ => panic!("expected Start"),
         }

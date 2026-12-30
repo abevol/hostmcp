@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 struct DaemonGuard {
     bin: &'static str,
@@ -134,4 +134,35 @@ fn daemon_lifecycle_start_status_url_call_stop() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&after_stop.stdout).contains("Stopped"));
+}
+
+#[test]
+fn bare_invocation_without_tty_fails_fast() {
+    let home = std::env::temp_dir().join(format!("hostmcp-notty-home-{}", uuid::Uuid::new_v4()));
+    let coord = std::env::temp_dir().join(format!("hostmcp-notty-coord-{}", uuid::Uuid::new_v4()));
+    let bin = env!("CARGO_BIN_EXE_hostmcp");
+
+    for args in [vec![], vec!["--profile", "test"]] {
+        let out = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .env("HOSTMCP_HOME", &home)
+            .env("HOSTMCP_COORD_DIR", &coord)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for args {args:?}, got status={} stdout={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("tty") && stderr.contains("hostmcp"),
+            "unexpected stderr for args {args:?}: {stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&coord);
 }

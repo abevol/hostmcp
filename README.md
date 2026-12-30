@@ -23,11 +23,13 @@ On Windows, append `.exe` to the output filename (`hostmcp-tsfunnel.exe`).
 
 ## Usage
 
-Interactive wizard:
+Interactive wizard (requires a TTY on stdin):
 
 ```bash
 hostmcp
 ```
+
+Passing any start flag (for example `--tunnel cloudflare_auth`) or using `start` / `restart` runs in strictly non-interactive command mode (never reads from stdin).
 
 Local loopback daemon in read-only or read-write mode:
 
@@ -80,7 +82,7 @@ Supported `connect` targets are `claude-desktop`, `claude-code`, `cursor`, `code
 Supported `--tunnel` values are `auto`, `local`, `tunnl_gg`, `localhost_run`, `cloudflare_quick`, `cloudflare_auth`, `frp_custom`, and `tailscale_funnel`.
 
 - Fixed tunnels (`cloudflare_auth`, `frp_custom`, `tailscale_funnel`) acquire cross-process lease files under `~/.hostmcp-locks/tunnels/` to prevent concurrent hijacking.
-- `cloudflare_auth` supports both manual Zero Trust tokens (`--cf-token --cf-hostname`) and automatic locally-managed setup via `cloudflared` CLI (omit `--cf-token` to launch browser login once, choose a root domain, and isolate `cert.pem`, credentials, `state.json`, and dynamic `config.yml` under `<profile_home>/cloudflare/`). Pass `--cf-relogin` to re-authenticate or switch domains. By default, the subdomain uses `mcp-<profile>` when `--profile` is set (otherwise `mcp-<6-char-hash>.<root_domain>`), with an interactive confirmation step before DNS binding unless `--cf-hostname` is passed; the underlying named tunnel is isolated per device (`mcp-<profile>-<4-char-hash>` for named profiles) to avoid cross-machine collisions on shared accounts.
+- `cloudflare_auth` supports both manual Zero Trust tokens (`--cf-token --cf-hostname`) and automatic locally-managed setup via `cloudflared` CLI (omit `--cf-token` to launch browser login once, choose a root domain, and isolate `cert.pem`, credentials, `state.json`, and dynamic `config.yml` under `<profile_home>/cloudflare/`). Pass `--cf-relogin` to re-authenticate or switch domains. By default, the subdomain uses `mcp-<profile>` when `--profile` is set (otherwise `mcp-<6-char-hash>.<root_domain>`): the interactive wizard confirms the subdomain in its menu, while non-interactive command mode never reads from stdin and directly uses the default subdomain unless `--cf-hostname` is passed (browser OAuth login still runs if local credentials are missing or `--cf-relogin` is set); the underlying named tunnel is isolated per device (`mcp-<profile>-<4-char-hash>` for named profiles) to avoid cross-machine collisions on shared accounts.
 - `tailscale_funnel` searches `HOSTMCP_TSFUNNEL_BIN`, the directory containing the `hostmcp` binary, `~/.hostmcp/bin/`, and `PATH`. If missing, explicit mode prints the build command and `auto` mode skips to the next provider.
 - The `tsnet` sidecar emits JSON Lines events (`auth_url`, `connected`, `ready`, `cert_ready`, `cert_error`, `error`) on stdout and warms TLS certificates asynchronously via `CertPair` with backoff retries.
 - Active tunnels are supervised with exponential backoff (`2s`, `4s`, `8s`, `15s`) and a `30s` healthy uptime reset.

@@ -14,6 +14,7 @@ use hostmcp::core::types::AccessMode;
 use hostmcp::mcp::stdio::run_stdio;
 use hostmcp::tools::ToolRegistry;
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -87,7 +88,7 @@ fn dispatch(cmd: ParsedCommand) -> Result<(), String> {
                 .unwrap_or(4)
                 .clamp(2, 8);
             let rt = build_runtime(workers)?;
-            rt.block_on(start_instance(cfg, lang, &lang_raw))
+            rt.block_on(start_instance(cfg, lang, &lang_raw, false))
         }
         ParsedCommand::RotateKey { profile, lang, json } => ops::cmd_rotate_key(&profile, json, lang),
         ParsedCommand::Completions { shell } => {
@@ -108,6 +109,16 @@ fn dispatch(cmd: ParsedCommand) -> Result<(), String> {
         ParsedCommand::Start { opts, interactive } => {
             let mut cfg = config_for(&opts)?;
             if interactive && std::env::var("HOSTMCP_DAEMON_HANDSHAKE").is_err() {
+                if !std::io::stdin().is_terminal() {
+                    return Err(format!(
+                        "{}\nCause: interactive wizard requires a TTY on stdin.\nNext: pass explicit flags (e.g. `hostmcp start --local-only --read-only -r . -d`, `hostmcp --tunnel cloudflare_auth`) or run `hostmcp --help`.",
+                        opts.lang.t(
+                            "Interactive mode requires a terminal",
+                            "交互模式需要终端环境",
+                            "対話モードには端末が必要です",
+                        )
+                    ));
+                }
                 let running = query_running_state_sync(&opts.profile);
                 let is_running = running.is_some();
                 let banner = running.as_ref().map(|r| format!("Running PID {} · {}", r.pid, r.url));
@@ -127,7 +138,7 @@ fn dispatch(cmd: ParsedCommand) -> Result<(), String> {
                 .unwrap_or(4)
                 .clamp(2, 8);
             let rt = build_runtime(workers)?;
-            rt.block_on(start_instance(cfg, opts.lang, &opts.lang_raw))
+            rt.block_on(start_instance(cfg, opts.lang, &opts.lang_raw, interactive))
         }
     }
 }

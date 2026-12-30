@@ -32,8 +32,6 @@ const ORIGIN_CERT_BEGIN: &str = "-----BEGIN ARGO TUNNEL TOKEN-----";
 const ORIGIN_CERT_END: &str = "-----END ARGO TUNNEL TOKEN-----";
 
 pub type RootDomainPrompt<'a> = &'a mut (dyn FnMut(&str) -> Option<String> + Send);
-pub type SubdomainConfirmPrompt<'a> =
-    &'a mut (dyn FnMut(&str, Option<&str>) -> Option<String> + Send);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -795,7 +793,6 @@ fn state_matches_request(state: &CloudflareCliState, zone_id: &str, requested: O
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn ensure_cloudflare_cli_ready(
     home_dir: &Path,
     profile: &str,
@@ -804,7 +801,6 @@ pub async fn ensure_cloudflare_cli_ready(
     force_relogin: bool,
     on_status: Arc<dyn Fn(&str) + Send + Sync>,
     prompt_root_domain: Option<RootDomainPrompt<'_>>,
-    confirm_subdomain: Option<SubdomainConfirmPrompt<'_>>,
 ) -> Result<CloudflareCliState, String> {
     let bin = ensure_cloudflared(home_dir).await?;
     let cf_dir = cloudflare_dir(home_dir);
@@ -819,7 +815,7 @@ pub async fn ensure_cloudflare_cli_ready(
         let _ = fs::remove_file(&state_path);
     }
 
-    let mut requested = normalize_cf_host_input(requested_hostname);
+    let requested = normalize_cf_host_input(requested_hostname);
     let existing_state = if force_relogin {
         None
     } else {
@@ -854,15 +850,6 @@ pub async fn ensure_cloudflare_cli_ready(
         Some(r) => Some(r),
         None => fetch_zone_name(&cert).await,
     };
-
-    if requested.is_none()
-        && let Some(confirm_fn) = confirm_subdomain
-    {
-        let Some(input) = confirm_fn(&default_subdomain, resolved_root.as_deref()) else {
-            return Err("Cloudflare tunnel setup cancelled.".into());
-        };
-        requested = normalize_cf_host_input(Some(&input));
-    }
 
     let (tunnel_id, tunnel_name, cred_path) = ensure_named_tunnel(
         &bin,
@@ -1199,7 +1186,6 @@ pub async fn start_cloudflare_auth(
         cfg.cf_hostname.as_deref(),
         cfg.cf_relogin,
         on_status,
-        None,
         None,
     )
     .await?;
