@@ -171,7 +171,7 @@ impl ConfigState {
             open: self.allow_open,
             apple_script: self.allow_apple_script,
             gui: self.allow_gui,
-            power_shell: self.platform == "win32",
+            power_shell: self.platform == "windows",
             read_tools_require_auth: self.connection_mode != ConnectionMode::Local,
             oauth: self.connection_mode != ConnectionMode::Local && !self.quick_tunnel,
             pin_fallback_for_control: self.has_configured_control_pin(),
@@ -373,7 +373,7 @@ impl RuntimeConfig {
             allow_apple_script: merged
                 .get("ALLOW_APPLESCRIPT")
                 .map(|s| s.trim() == "1")
-                .unwrap_or(platform == "darwin"),
+                .unwrap_or(platform == "macos"),
             allow_gui: parse_flag(merged.get("ALLOW_GUI")),
             linux_desktop: merged
                 .get("HOSTMCP_LINUX_DESKTOP")
@@ -549,7 +549,7 @@ impl RuntimeConfig {
             st.allow_open = parse_flag(pick("ALLOW_OPEN").as_ref());
             st.allow_apple_script = pick("ALLOW_APPLESCRIPT")
                 .map(|s| s.trim() == "1")
-                .unwrap_or(st.platform == "darwin");
+                .unwrap_or(st.platform == "macos");
             st.allow_gui = parse_flag(pick("ALLOW_GUI").as_ref());
             st.linux_desktop = pick("HOSTMCP_LINUX_DESKTOP")
                 .map(|s| s.trim().to_string())
@@ -904,9 +904,9 @@ impl RuntimeConfig {
 
 pub fn current_platform() -> &'static str {
     if cfg!(windows) {
-        "win32"
+        "windows"
     } else if cfg!(target_os = "macos") {
-        "darwin"
+        "macos"
     } else if cfg!(target_os = "android") {
         "android"
     } else {
@@ -916,8 +916,8 @@ pub fn current_platform() -> &'static str {
 
 pub fn platform_label(platform: &str) -> &'static str {
     match platform {
-        "win32" => "Windows",
-        "darwin" => "macOS",
+        "windows" => "Windows",
+        "macos" => "macOS",
         "linux" => "Linux",
         "android" => "Android",
         _ => "Unknown",
@@ -1544,5 +1544,16 @@ mod tests {
         assert!(st_after.config_generation > gen_before);
         assert!(st_after.relax_tool_annotations);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn platform_uses_rust_os_names() {
+        let p = current_platform();
+        assert_ne!(p, "win32");
+        assert_ne!(p, "darwin");
+        assert_eq!(platform_label("windows"), "Windows");
+        assert_eq!(platform_label("macos"), "macOS");
+        assert_eq!(platform_label("linux"), "Linux");
+        assert_eq!(platform_label("android"), "Android");
     }
 }

@@ -492,7 +492,7 @@ impl ToolHandler for RunShellTool {
                 if let Err(e) = ctx.auth.require_capability("ALLOW_APPLESCRIPT", st.allow_apple_script, pin, &ctx.auth_ctx) {
                     return error_result(e.message, Some(e.code));
                 }
-                if st.platform != "darwin" {
+                if st.platform != "macos" {
                     return error_result("AppleScript is only supported on macOS.", Some("INVALID_ARGUMENTS"));
                 }
             } else if let Err(e) = ctx.auth.require_capability(
