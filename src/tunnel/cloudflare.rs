@@ -185,6 +185,23 @@ pub fn default_cf_subdomain(profile: &str, device_id: &str) -> String {
     }
 }
 
+pub fn default_cf_tunnel_name(profile: &str, device_id: &str) -> String {
+    let base = default_cf_subdomain(profile, device_id);
+    let prof = profile.trim();
+    let trimmed_dev = device_id.trim();
+    if prof.is_empty() || prof.eq_ignore_ascii_case("default") || trimmed_dev.is_empty() {
+        return base;
+    }
+    let digest = Sha256::digest(trimmed_dev.as_bytes());
+    let suffix = hex::encode(&digest[..2]);
+    let prefix = if base.len() > 58 {
+        base[..58].trim_end_matches('-')
+    } else {
+        base.as_str()
+    };
+    format!("{prefix}-{suffix}")
+}
+
 pub fn normalize_cf_host_input(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty() {
@@ -827,7 +844,8 @@ pub async fn ensure_cloudflare_cli_ready(
         .map_err(|e| format!("Failed to read {}: {e}", cert_path.display()))?;
     let cert = parse_origin_cert_token(&pem)?;
 
-    let preferred_name = default_cf_subdomain(profile, device_id);
+    let default_subdomain = default_cf_subdomain(profile, device_id);
+    let preferred_tunnel_name = default_cf_tunnel_name(profile, device_id);
     let known_root = existing_state
         .as_ref()
         .filter(|st| st.zone_id == cert.zone_id && !st.root_domain.trim().is_empty())
@@ -840,7 +858,7 @@ pub async fn ensure_cloudflare_cli_ready(
     if requested.is_none()
         && let Some(confirm_fn) = confirm_subdomain
     {
-        let Some(input) = confirm_fn(&preferred_name, resolved_root.as_deref()) else {
+        let Some(input) = confirm_fn(&default_subdomain, resolved_root.as_deref()) else {
             return Err("Cloudflare tunnel setup cancelled.".into());
         };
         requested = normalize_cf_host_input(Some(&input));
@@ -850,7 +868,7 @@ pub async fn ensure_cloudflare_cli_ready(
         &bin,
         &cf_dir,
         &cert_path,
-        &preferred_name,
+        &preferred_tunnel_name,
         existing_state.as_ref(),
         &cert.zone_id,
     )
@@ -868,7 +886,7 @@ pub async fn ensure_cloudflare_cli_ready(
         opt_label => {
             let label = opt_label
                 .map(sanitize_cf_label)
-                .unwrap_or_else(|| preferred_name.clone());
+                .unwrap_or_else(|| default_subdomain.clone());
 
             if let Some(root) = resolved_root {
                 let fqdn = format!("{label}.{root}");
@@ -1394,6 +1412,25 @@ mod tests {
         assert_eq!(sub, default_cf_subdomain("default", "windows_ab12_cd"));
         assert_ne!(sub, default_cf_subdomain("", "windows_ef34_gh"));
         assert_eq!(default_cf_subdomain("", ""), "mcp");
+
+        let t1 = default_cf_tunnel_name("work", "windows_ab12_cd");
+        let t2 = default_cf_tunnel_name("work", "windows_ef34_gh");
+        assert!(t1.starts_with("mcp-work-"));
+        assert_eq!(t1.len(), "mcp-work-".len() + 4);
+        assert!(t1["mcp-work-".len()..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_ne!(t1, t2);
+        assert_eq!(default_cf_tunnel_name("", "windows_ab12_cd"), sub);
+        assert_eq!(default_cf_tunnel_name("default", "windows_ab12_cd"), sub);
+        assert_eq!(default_cf_tunnel_name("work", ""), "mcp-work");
+        assert_eq!(default_cf_tunnel_name("", ""), "mcp");
+        let long_prof = "a".repeat(80);
+        let long_tunnel = default_cf_tunnel_name(&long_prof, "windows_ab12_cd");
+        assert!(long_tunnel.len() <= 63);
+        let (long_prefix, long_suffix) = long_tunnel.rsplit_once('-').unwrap();
+        assert_eq!(long_suffix.len(), 4);
+        assert!(long_suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert!(long_prefix.starts_with("mcp-"));
+
         assert_eq!(
             normalize_cf_host_input(Some("  HTTPS://MCP.Example.COM/ ")).as_deref(),
             Some("mcp.example.com")
